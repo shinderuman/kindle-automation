@@ -1,0 +1,295 @@
+package checks
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/shinderuman/kindle-automation/internal/domain/book"
+	"github.com/shinderuman/kindle-automation/internal/storage"
+)
+
+func (r *Runner) rememberNotified(ctx context.Context) error {
+	records, err := r.notified.Books(ctx)
+	if err != nil {
+		return err
+	}
+	var newASINs []string
+	for _, record := range records {
+		if _, pending := r.journal.state.Pending[record.ASIN]; record.ASIN != "" && !pending && !r.journal.state.Seen[record.ASIN] {
+			newASINs = append(newASINs, record.ASIN)
+		}
+	}
+	if len(newASINs) == 0 {
+		return nil
+	}
+	return r.journal.update(func(state *candidateState) {
+		for _, asin := range newASINs {
+			state.Seen[asin] = true
+		}
+	})
+}
+
+func (r *Runner) resumeCandidates(ctx context.Context, kind Kind) (map[string]bool, []error) {
+	resumedPaper := make(map[string]bool)
+	var failures []error
+	for _, asin := range slices.Sorted(maps.Keys(r.journal.state.Pending)) {
+		pending := r.journal.state.Pending[asin]
+		if pending.Kind == kind {
+			if pending.Paper != nil {
+				resumedPaper[pending.Paper.Book.ASIN] = true
+			}
+			if err := r.completeCandidate(ctx, pending, true); err != nil {
+				failures = append(failures, fmt.Errorf("resume %s: %w", asin, err))
+			}
+		}
+	}
+	return resumedPaper, failures
+}
+
+func (r *Runner) startCandidate(ctx context.Context, pending candidateWork) error {
+	asin := pending.Kindle.Book.ASIN
+	if _, exists := r.journal.state.Pending[asin]; exists {
+		return nil
+	}
+	if err := r.savePending(pending); err != nil {
+		return err
+	}
+	return r.completeCandidate(ctx, pending, false)
+}
+
+func (r *Runner) savePending(pending candidateWork) error {
+	return r.journal.update(func(state *candidateState) { state.Pending[pending.Kindle.Book.ASIN] = pending })
+}
+
+func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, resume bool) error {
+	bookRecord := pending.Kindle.Book
+	asin := bookRecord.ASIN
+	checked := pending.Paper
+	if resume && checked != nil {
+		latest, exists, err := r.paper.Record(ctx, checked.Book.ASIN)
+		if err != nil {
+			return err
+		}
+		switch {
+		case !exists && pending.PaperDeleteStarted:
+			checked = nil
+		case !exists:
+			r.logger.InfoContext(ctx, "candidate_paper_changed", "asin", asin, "paper_asin", checked.Book.ASIN)
+			return r.finishCandidate(ctx, asin, "", pending.UpcomingSaved)
+		case !latest.Matches(*checked):
+			if err := r.retainPaper(checked.Book.ASIN); err != nil {
+				return err
+			}
+			if !pending.UpcomingSaved || !latest.Book.ReleaseDate.Equal(checked.Book.ReleaseDate) {
+				return r.finishCandidate(ctx, asin, "", pending.UpcomingSaved)
+			}
+			checked = nil
+		}
+	}
+	if pending.Author != "" {
+		_, exists, err := r.authors.ApplyLatestRelease(ctx, pending.Author, bookRecord.ReleaseDate, bookRecord.Title, book.CleanURL(bookRecord.URL))
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return r.finishCandidate(ctx, asin, "", pending.UpcomingSaved)
+		}
+		if !bookRecord.ReleaseDate.After(r.now()) {
+			if pending.UpcomingRevision != "" && !pending.UpcomingSaved {
+				_, exists, revision, err := r.upcoming.VersionedRecord(ctx, asin)
+				if err != nil {
+					return err
+				}
+				if !exists && !sameObjectVersion(pending.UpcomingRevision, revision) {
+					return fmt.Errorf("cannot verify prior Upcoming write for %s", asin)
+				}
+				pending.UpcomingSaved = exists
+			}
+			return r.finishCandidate(ctx, asin, "", pending.UpcomingSaved)
+		}
+	}
+	if err := r.saveUpcoming(ctx, &pending); err != nil {
+		return err
+	}
+	upcoming, exists, err := r.upcoming.Record(ctx, asin)
+	if err != nil {
+		return err
+	}
+	if !pending.UpcomingSaved || !exists {
+		return r.finishCandidate(ctx, asin, "", true)
+	}
+	if pending.Paper != nil && !sameReleaseDay(upcoming.Book.ReleaseDate, pending.Kindle.Book.ReleaseDate) {
+		return r.finishCandidate(ctx, asin, "", true)
+	}
+	if _, err := r.notified.InsertIfMissing(ctx, bookRecord); err != nil {
+		return err
+	}
+	if checked != nil {
+		current, exists, err := r.upcoming.Record(ctx, asin)
+		if err != nil {
+			return err
+		}
+		if !exists || !sameReleaseDay(current.Book.ReleaseDate, bookRecord.ReleaseDate) {
+			return r.finishCandidate(ctx, asin, "", true)
+		}
+		pending.PaperDeleteStarted = true
+		if err := r.savePending(pending); err != nil {
+			return err
+		}
+		if err := r.deletePaper(ctx, *checked, asin, bookRecord.ReleaseDate); err != nil {
+			return err
+		}
+	}
+	latest, exists, err := r.upcoming.Record(ctx, asin)
+	if err != nil {
+		return err
+	}
+	message := ""
+	if exists && pending.Notify && latest.Book.Title != "" && latest.Book.CurrentPrice.Valid() &&
+		(pending.Paper != nil && sameReleaseDay(latest.Book.ReleaseDate, bookRecord.ReleaseDate) ||
+			pending.Paper == nil && latest.Book.ReleaseDate.After(r.now()) && !r.excludesTitle(latest.Book.Title)) {
+		message = candidateNotification(pending, latest.Book)
+	}
+	return r.finishCandidate(ctx, asin, message, true)
+}
+
+func (r *Runner) saveUpcoming(ctx context.Context, pending *candidateWork) error {
+	if pending.UpcomingSaved {
+		return nil
+	}
+	asin := pending.Kindle.Book.ASIN
+	current, exists, revision, err := r.upcoming.VersionedRecord(ctx, asin)
+	if err != nil {
+		return err
+	}
+	if exists {
+		pending.UpcomingSaved = true
+		pending.Notify = pending.Notify && pending.UpcomingRevision != "" && current.Matches(pending.Kindle)
+		return r.savePending(*pending)
+	}
+	if pending.UpcomingRevision != "" && !sameObjectVersion(pending.UpcomingRevision, revision) {
+		return fmt.Errorf("cannot verify prior Upcoming write for %s", asin)
+	}
+	inserted, putErr := r.upcoming.InsertIfMissingWithWrite(ctx, pending.Kindle.Book, func(revision string, put func() error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pending.UpcomingRevision = revision
+		if err := r.savePending(*pending); err != nil {
+			return err
+		}
+		err := put()
+		if errors.Is(err, storage.ErrPreconditionFailed) {
+			pending.UpcomingRevision = ""
+			if journalErr := r.savePending(*pending); journalErr != nil {
+				return journalErr
+			}
+		}
+		return err
+	})
+	if putErr != nil {
+		if pending.UpcomingRevision == "" {
+			return putErr
+		}
+		stored, exists, err := r.upcoming.Record(ctx, asin)
+		if err != nil || !exists {
+			return errors.Join(putErr, err)
+		}
+		if !stored.Matches(pending.Kindle) {
+			return putErr
+		}
+		r.logger.InfoContext(ctx, "candidate_upcoming_write_confirmed", "asin", asin, "error", putErr)
+		inserted = true
+	}
+	pending.UpcomingSaved = true
+	pending.Notify = pending.Notify && inserted
+	return r.savePending(*pending)
+}
+
+func (r *Runner) retainPaper(paperASIN string) error {
+	if r.journal.state.RetainedPaper[paperASIN] {
+		return nil
+	}
+	return r.journal.update(func(state *candidateState) {
+		state.RetainedPaper[paperASIN] = true
+		delete(state.PaperChecks, paperASIN)
+	})
+}
+
+var errMatchingKindleMissing = errors.New("matching saved Kindle missing")
+
+func (r *Runner) deletePaper(ctx context.Context, paper storage.BookRecord, kindleASIN string, release time.Time) error {
+	asin := paper.Book.ASIN
+	if checked, exists := r.journal.state.PaperChecks[asin]; exists {
+		paper = checked
+	} else if err := r.journal.update(func(state *candidateState) { state.PaperChecks[asin] = paper }); err != nil {
+		return err
+	}
+	err := r.paper.DeleteIfUnchangedWithWrite(ctx, paper, func(_ string, put func() error) error {
+		matching, err := r.hasMatchingSavedKindle(ctx, kindleASIN, release)
+		if err != nil {
+			return err
+		}
+		if !matching {
+			return errMatchingKindleMissing
+		}
+		return put()
+	})
+	if errors.Is(err, errMatchingKindleMissing) {
+		return nil
+	}
+	if errors.Is(err, storage.ErrTargetChanged) {
+		return errors.Join(err, r.retainPaper(paper.Book.ASIN))
+	}
+	if err != nil {
+		return err
+	}
+	return r.journal.update(func(state *candidateState) { delete(state.PaperChecks, asin) })
+}
+
+func (r *Runner) finishCandidate(ctx context.Context, asin, message string, seen bool) error {
+	if err := r.journal.update(func(state *candidateState) {
+		if pending, exists := state.Pending[asin]; exists && pending.Paper != nil {
+			delete(state.PaperChecks, pending.Paper.Book.ASIN)
+		}
+		delete(state.Pending, asin)
+		if seen {
+			state.Seen[asin] = true
+		}
+	}); err != nil {
+		return err
+	}
+	if message != "" {
+		if err := r.notify.Notify(ctx, message); err != nil {
+			r.logger.ErrorContext(ctx, "candidate_notification_failed", "asin", asin, "error", err)
+		}
+	}
+	return nil
+}
+
+func candidateNotification(pending candidateWork, kindle book.KindleBook) string {
+	if pending.Paper == nil {
+		return fmt.Sprintf("📚 新刊予定があります: %s\n作者: %s\n発売日: %s\nASIN: %s\n%s",
+			kindle.Title, pending.Author, kindle.ReleaseDate.Format(time.DateOnly), kindle.ASIN, kindle.URL)
+	}
+	paper := pending.Paper.Book
+	paperLine := "📕 紙書籍(価格取得不可): " + paper.URL
+	if paper.CurrentPrice.Valid() {
+		paperLine = fmt.Sprintf("📕 紙書籍(%.0f円): %s", paper.CurrentPrice.Yen(), paper.URL)
+	}
+	return fmt.Sprintf("📚 新刊予定があります: %s\n%s\n📱 電子書籍(%.0f円): %s",
+		kindle.Title, paperLine, kindle.CurrentPrice.Yen(), kindle.URL)
+}
+
+func sameReleaseDay(a, b time.Time) bool {
+	return a.In(jst).Format(time.DateOnly) == b.In(jst).Format(time.DateOnly)
+}
+
+func sameObjectVersion(attempted, current string) bool {
+	return strings.HasPrefix(current, "version:") && attempted == current
+}

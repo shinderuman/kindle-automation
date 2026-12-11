@@ -1,0 +1,169 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/shinderuman/kindle-automation/internal/domain/book"
+)
+
+const defaultMergeRetries = 3
+
+var ErrTargetRemoved = errors.New("target removed")
+
+func mutateBooks(ctx context.Context, store ObjectStore, key string, maxRetry int, mutate func([]BookRecord) ([]BookRecord, error)) error {
+	return mutateBooksWithWrite(ctx, store, key, maxRetry, mutate, nil)
+}
+
+func mutateBooksWithWrite(ctx context.Context, store ObjectStore, key string, maxRetry int,
+	mutate func([]BookRecord) ([]BookRecord, error), write func(string, func() error) error) error {
+	var lastErr error
+	for attempt := 0; attempt <= maxRetry; attempt++ {
+		obj, err := store.Get(ctx, key)
+		if err != nil {
+			return fmt.Errorf("get %s: %w", key, err)
+		}
+		records, err := DecodeBooks(obj.Body)
+		if err != nil {
+			return fmt.Errorf("decode %s: %w", key, err)
+		}
+		next, err := mutate(records)
+		if err != nil {
+			return err
+		}
+		next = dedupAndSortBookRecords(next)
+		body, err := EncodeBooks(next)
+		if err != nil {
+			return fmt.Errorf("encode %s: %w", key, err)
+		}
+		if bytes.Equal(body, obj.Body) {
+			return nil
+		}
+		put := func() error { return store.Put(ctx, key, body, PutOptions{IfMatch: obj.ETag}) }
+		if write == nil {
+			err = put()
+		} else {
+			err = write(obj.revision(), put)
+		}
+		if err != nil {
+			if errors.Is(err, ErrPreconditionFailed) && attempt < maxRetry {
+				lastErr = err
+				continue
+			}
+			return fmt.Errorf("put %s: %w", key, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("merge %s failed after %d retries: %w", key, maxRetry, lastErr)
+}
+
+func UpdateOneBook(ctx context.Context, store ObjectStore, key, asin string, update func(book.KindleBook) book.KindleBook) (bool, error) {
+	err := mutateBooks(ctx, store, key, defaultMergeRetries, func(records []BookRecord) ([]BookRecord, error) {
+		idx := findBookIndex(records, asin)
+		if idx == -1 {
+			return nil, ErrTargetRemoved
+		}
+		records[idx].Book = update(records[idx].Book)
+		return records, nil
+	})
+	if errors.Is(err, ErrTargetRemoved) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func UpsertBookRecord(ctx context.Context, store ObjectStore, key string, target BookRecord) error {
+	return mutateBooks(ctx, store, key, defaultMergeRetries, func(records []BookRecord) ([]BookRecord, error) {
+		idx := findBookIndex(records, target.Book.ASIN)
+		if idx == -1 {
+			return append(records, target), nil
+		}
+		updated := target.Book
+		updated.CreatedAt = records[idx].Book.CreatedAt
+		records[idx].Book = updated
+		return records, nil
+	})
+}
+
+func UpsertBookRecordChanged(ctx context.Context, store ObjectStore, key string, target BookRecord) (bool, error) {
+	var changed bool
+	err := mutateBooks(ctx, store, key, defaultMergeRetries, func(records []BookRecord) ([]BookRecord, error) {
+		idx := findBookIndex(records, target.Book.ASIN)
+		if idx == -1 {
+			changed = true
+			return append(records, target), nil
+		}
+		updated := target.Book
+		updated.CreatedAt = records[idx].Book.CreatedAt
+		if !bookAmazonFieldsEqual(records[idx].Book, updated) {
+			changed = true
+		}
+		records[idx].Book = updated
+		return records, nil
+	})
+	return changed, err
+}
+
+func bookAmazonFieldsEqual(a, b book.KindleBook) bool {
+	return a.ASIN == b.ASIN &&
+		a.Title == b.Title &&
+		a.URL == b.URL &&
+		a.ReleaseDate.Equal(b.ReleaseDate) &&
+		priceEqual(a.CurrentPrice, b.CurrentPrice) &&
+		priceEqual(a.MaxPrice, b.MaxPrice)
+}
+
+func priceEqual(a, b book.Price) bool {
+	return a.Valid() == b.Valid() && a.Yen() == b.Yen()
+}
+
+func findBookIndex(records []BookRecord, asin string) int {
+	for i, r := range records {
+		if r.Book.ASIN == asin {
+			return i
+		}
+	}
+	return -1
+}
+
+func dedupAndSortBookRecords(records []BookRecord) []BookRecord {
+	deduped := dedupBookRecords(records)
+	sorted := append([]BookRecord(nil), deduped...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if !sameBookDay(sorted[i].Book.ReleaseDate, sorted[j].Book.ReleaseDate) {
+			return sorted[i].Book.ReleaseDate.After(sorted[j].Book.ReleaseDate)
+		}
+		return sorted[i].Book.Title < sorted[j].Book.Title
+	})
+	return sorted
+}
+
+func dedupBookRecords(records []BookRecord) []BookRecord {
+	seen := make(map[string]struct{})
+	out := make([]BookRecord, 0, len(records))
+	for _, r := range records {
+		if r.Book.ASIN == "" {
+			out = append(out, r)
+			continue
+		}
+		if _, exists := seen[r.Book.ASIN]; exists {
+			continue
+		}
+		seen[r.Book.ASIN] = struct{}{}
+		out = append(out, r)
+	}
+	return out
+}
+
+func sameBookDay(a, b time.Time) bool {
+	au := a.UTC()
+	bu := b.UTC()
+	return au.Year() == bu.Year() && au.Month() == bu.Month() && au.Day() == bu.Day()
+}
