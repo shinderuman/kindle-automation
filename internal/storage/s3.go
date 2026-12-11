@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -17,6 +18,16 @@ import (
 type S3Store struct {
 	client *s3.Client
 	bucket string
+}
+
+type putTransport struct {
+	s3.HTTPClient
+	attempted bool
+}
+
+func (t *putTransport) Do(req *http.Request) (*http.Response, error) {
+	t.attempted = true
+	return t.HTTPClient.Do(req)
 }
 
 func NewS3Store(client *s3.Client, bucket string) *S3Store {
@@ -50,7 +61,7 @@ func (s *S3Store) Get(ctx context.Context, key string) (Object, error) {
 
 func (s *S3Store) Put(ctx context.Context, key string, body []byte, opts PutOptions) error {
 	if opts.IfMatch == "" && opts.IfNoneMatch != "*" {
-		return fmt.Errorf("s3 put %s: missing ETag", key)
+		return fmt.Errorf("s3 put %s: missing ETag: %w", key, ErrWriteRejected)
 	}
 	input := &s3.PutObjectInput{
 		Bucket: aws.String(s.bucket),
@@ -63,12 +74,27 @@ func (s *S3Store) Put(ctx context.Context, key string, body []byte, opts PutOpti
 	if opts.IfNoneMatch == "*" {
 		input.IfNoneMatch = aws.String("*")
 	}
-	if _, err := s.client.PutObject(ctx, input, func(options *s3.Options) { options.Retryer = aws.NopRetryer{} }); err != nil {
+	transport := &putTransport{}
+	if _, err := s.client.PutObject(ctx, input, func(options *s3.Options) {
+		options.Retryer = aws.NopRetryer{}
+		transport.HTTPClient = options.HTTPClient
+		options.HTTPClient = transport
+	}); err != nil {
+		if !transport.attempted {
+			return fmt.Errorf("s3 put %s: %w: %w", key, ErrWriteRejected, err)
+		}
 		var apiErr smithy.APIError
 		var responseErr *smithyhttp.ResponseError
 		if (errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed") ||
 			(errors.As(err, &responseErr) && (responseErr.HTTPStatusCode() == 409 || responseErr.HTTPStatusCode() == 412)) {
 			return ErrPreconditionFailed
+		}
+		if responseErr != nil && responseErr.HTTPStatusCode() >= 400 && responseErr.HTTPStatusCode() < 500 && apiErr != nil {
+			switch apiErr.ErrorCode() {
+			case "AccessDenied", "InvalidAccessKeyId", "InvalidArgument", "InvalidRequest", "NoSuchBucket",
+				"BadDigest", "SignatureDoesNotMatch", "ExpiredToken", "InvalidToken", "TokenRefreshRequired":
+				return fmt.Errorf("s3 put %s: %w: %w", key, ErrWriteRejected, err)
+			}
 		}
 		return fmt.Errorf("s3 put %s: %w", key, err)
 	}

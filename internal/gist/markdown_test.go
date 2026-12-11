@@ -32,6 +32,13 @@ func TestBooksMarkdown_Empty(t *testing.T) {
 	}
 }
 
+func TestBooksMarkdownDisplaysMissingPrice(t *testing.T) {
+	got := BooksMarkdown([]book.KindleBook{{Title: "作品 ] 改訂版", URL: "https://example.org/book"}})
+	if !strings.Contains(got, `作品 \] 改訂版 (価格取得不可)](https://example.org/book)`) || strings.Contains(got, "0円") {
+		t.Fatalf("markdown=%s", got)
+	}
+}
+
 func TestAuthorsMarkdown_Table(t *testing.T) {
 	authors := []book.Author{
 		{Name: "海李", URL: "https://www.amazon.co.jp/dp/B00000000A", LatestReleaseDate: time.Date(2025, 12, 28, 0, 0, 0, 0, time.UTC), LatestReleaseTitle: "最新作", LatestReleaseURL: "https://www.amazon.co.jp/dp/B00000000B"},
@@ -58,5 +65,16 @@ func TestAuthorsMarkdown_Empty(t *testing.T) {
 	}
 	if strings.Contains(got, "| [") {
 		t.Errorf("empty authors must have no data rows: %q", got)
+	}
+}
+
+func TestAuthorsMarkdownEscapesTableCells(t *testing.T) {
+	got := AuthorsMarkdown([]book.Author{{
+		Name: "作者 | 名前", URL: "https://example.org/author|name",
+		LatestReleaseTitle: "作品 | 特別版\n続き", LatestReleaseURL: "https://example.org/book",
+	}})
+	if !strings.Contains(got, `[作者 \| 名前](https://example.org/author%7Cname)`) ||
+		!strings.Contains(got, `作品 \| 特別版 続き](https://example.org/book)`) {
+		t.Fatalf("markdown=%s", got)
 	}
 }

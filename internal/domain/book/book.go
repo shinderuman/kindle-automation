@@ -112,13 +112,15 @@ func DedupAuthors(authors []Author) []Author {
 
 func SortAuthors(authors []Author) []Author {
 	sorted := append([]Author(nil), authors...)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		if !sameDay(sorted[i].LatestReleaseDate, sorted[j].LatestReleaseDate) {
-			return sorted[i].LatestReleaseDate.After(sorted[j].LatestReleaseDate)
-		}
-		return sorted[i].Name < sorted[j].Name
-	})
+	sort.SliceStable(sorted, func(i, j int) bool { return AuthorBefore(sorted[i], sorted[j]) })
 	return sorted
+}
+
+func AuthorBefore(a, b Author) bool {
+	if !sameDay(a.LatestReleaseDate, b.LatestReleaseDate) {
+		return a.LatestReleaseDate.After(b.LatestReleaseDate)
+	}
+	return a.Name < b.Name
 }
 
 func CleanURL(raw string) string {

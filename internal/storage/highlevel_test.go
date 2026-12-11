@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -336,9 +337,112 @@ func TestAuthorFileStore_SortsAuthors(t *testing.T) {
 		t.Fatalf("UpdateLatestRelease: %v", err)
 	}
 	obj, _ := store.Get(context.Background(), "authors")
-	body := string(obj.Body)
-	if strings.Index(body, "作者A") > strings.Index(body, "作者B") {
-		t.Errorf("authors not sorted by release date desc:\n%s", body)
+	authors, err := DecodeAuthors(obj.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, author := range authors {
+		names = append(names, author.Author.Name)
+	}
+	if !slices.Equal(names, []string{"作者A", "作者B"}) {
+		t.Errorf("authors=%v", names)
+	}
+}
+
+func TestAuthorUpdateKeepsBothNamelessRecords(t *testing.T) {
+	store := NewMemStore()
+	store.Seed("authors", `[{"Name":"","Memo":"first"},{"Name":"","Memo":"second"},{"Name":"作者"}]`)
+	if _, err := NewAuthorFileStore(store, "authors").UpdateLatestRelease(t.Context(), "作者", futureRelease, "新作", "u"); err != nil {
+		t.Fatal(err)
+	}
+	obj, _ := store.Get(t.Context(), "authors")
+	authors, err := DecodeAuthors(obj.Body)
+	if err != nil || len(authors) != 3 || authors[1].Author.Name != "" || authors[2].Author.Name != "" ||
+		string(authors[1].Extra["Memo"]) != `"first"` || string(authors[2].Extra["Memo"]) != `"second"` {
+		t.Fatalf("authors=%s error=%v", obj.Body, err)
+	}
+}
+
+func TestUnrelatedAuthorUpdatePreservesDuplicateManualFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		additional          string
+		want                []string
+	}{
+		{"different fields merge", `{"Name":"A","URL":"u"}`, `{"Name":"A","URL":"u","Memo":"manual"}`, "", []string{`"manual"`}},
+		{"conflicting memos survive", `{"Name":"A","URL":"u","Memo":"first"}`, `{"Name":"A","URL":"u","Memo":"second"}`, "", []string{`"first"`, `"second"`}},
+		{"conflicting URLs survive", `{"Name":"A","URL":"u","Memo":"first"}`, `{"Name":"A","URL":"another","Memo":"second"}`, "", []string{`"first"`, `"second"`}},
+		{"compatible later rows merge", `{"Name":"A","URL":"u","Memo":"first"}`, `{"Name":"A","URL":"u","Memo":"second"}`, `,{"Name":"A","URL":"u","Memo":"second","Note":"manual"}`, []string{`"first"`, `"second"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewMemStore()
+			store.Seed("authors", "["+tc.first+","+tc.second+tc.additional+`,{"Name":"B"}]`)
+			if _, err := NewAuthorFileStore(store, "authors").UpdateLatestRelease(t.Context(), "B", futureRelease, "new", "link"); err != nil {
+				t.Fatal(err)
+			}
+			object, _ := store.Get(t.Context(), "authors")
+			rows, err := DecodeAuthors(object.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, row := range rows {
+				if row.Author.Name == "A" {
+					got = append(got, string(row.Extra["Memo"]))
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("memos=%v want=%v", got, tc.want)
+			}
+			if tc.additional != "" && string(rows[len(rows)-1].Extra["Note"]) != `"manual"` {
+				t.Fatalf("merged rows=%s", object.Body)
+			}
+		})
+	}
+}
+
+func TestRetentionKeepsManualRecordWithoutReleaseDate(t *testing.T) {
+	store := NewMemStore()
+	store.Seed("notified", `[{"ASIN":"B0PENDING1","ReleaseDate":"発売未定","Memo":"manual"},{"ASIN":"B0EXPIRED1","ReleaseDate":"2026-08-09T00:00:00Z"}]`)
+	s := NewBookFileStore(store, "notified")
+	exists, err := s.ApplyRetentionAndExists(t.Context(), "B0EXPIRED1", testNow)
+	if err != nil || !exists {
+		t.Fatalf("exists=%v error=%v", exists, err)
+	}
+	obj, _ := store.Get(t.Context(), "notified")
+	records, err := DecodeBooks(obj.Body)
+	if err != nil || len(records) != 1 || records[0].Book.ASIN != "B0PENDING1" ||
+		string(records[0].Extra["Memo"]) != `"manual"` || string(records[0].Extra["ReleaseDate"]) != `"発売未定"` {
+		t.Fatalf("notified=%s error=%v", obj.Body, err)
+	}
+}
+
+func TestDeleteIfUnchangedChecksEveryDuplicate(t *testing.T) {
+	store := NewMemStore()
+	const same = `{"ASIN":"B0GT2KKGD7","Memo":"original"}`
+	const edited = `{"ASIN":"B0GT2KKGD7","Memo":"edited"}`
+	const original = "[" + same + "," + edited + "]"
+	store.Seed("paper", original)
+	s := NewBookFileStore(store, "paper")
+	checked, exists, err := s.Record(t.Context(), "B0GT2KKGD7")
+	if err != nil || !exists {
+		t.Fatalf("exists=%v error=%v", exists, err)
+	}
+	if err := s.DeleteIfUnchanged(t.Context(), checked); !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("delete error=%v", err)
+	}
+	obj, _ := store.Get(t.Context(), "paper")
+	if string(obj.Body) != original {
+		t.Fatalf("paper=%s", obj.Body)
+	}
+	store.Seed("paper", "["+same+","+same+"]")
+	if err := s.DeleteIfUnchanged(t.Context(), checked); err != nil {
+		t.Fatal(err)
+	}
+	obj, _ = store.Get(t.Context(), "paper")
+	if string(obj.Body) != "[]" {
+		t.Fatalf("paper=%s", obj.Body)
 	}
 }
 

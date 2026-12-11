@@ -50,7 +50,8 @@ func parseSearch(doc *goquery.Document) ([]SearchHit, string) {
 				if existing.Format == unknownFormat && hit.Format != unknownFormat {
 					existing.Edition = hit.Edition
 				}
-				if existing.PriceYen == nil && existing.Format == hit.Format {
+				if existing.Format == hit.Format && hit.PriceYen != nil &&
+					(existing.PriceYen == nil || *existing.PriceYen == 0 && *hit.PriceYen > 0) {
 					existing.PriceYen = hit.PriceYen
 				}
 				if existing.ReleaseDate == "" {
@@ -75,6 +76,9 @@ func parseSearch(doc *goquery.Document) ([]SearchHit, string) {
 func parseSearchCard(card *goquery.Selection) []SearchHit {
 	asin, _ := card.Attr("data-asin")
 	block := card.Find("[data-cy='title-recipe'], .s-title-instructions-style").First()
+	if block.Length() == 0 {
+		block = card
+	}
 	heading := block.Find("h2").First()
 	if heading.Length() == 0 {
 		heading = card.Find("h2").First()
@@ -110,6 +114,18 @@ func parseSearchCard(card *goquery.Selection) []SearchHit {
 		}
 	})
 	const buyingOption = "[data-csa-c-buying-option-type='KINDLE_ALC']"
+	var zeroPrice *int
+	usePrice := func(price *int) bool {
+		if price == nil {
+			return true
+		}
+		if *price == 0 {
+			zeroPrice = price
+			return true
+		}
+		hits[0].PriceYen = price
+		return false
+	}
 	card.Find(buyingOption).EachWithBreak(func(_ int, option *goquery.Selection) bool {
 		optionASIN, _ := option.Attr("data-csa-c-asin")
 		if optionASIN != asin || !matchesPriceASIN(option.AddSelection(option.ParentsFiltered(priceASINSelector)), asin) {
@@ -120,15 +136,17 @@ func parseSearchCard(card *goquery.Selection) []SearchHit {
 		}
 		if hits[0].Format == kindleFormat {
 			price, _ := option.Attr("data-csa-c-price-to-pay")
-			hits[0].PriceYen = matchAmount(amountPattern, price)
+			return usePrice(matchAmount(amountPattern, price))
 		}
-		return hits[0].PriceYen == nil
+		return true
 	})
 	if hits[0].Format == kindleFormat && hits[0].PriceYen == nil {
 		card.Find("[data-cy='price-recipe'], .puis-price-instructions-style").EachWithBreak(func(_ int, priceBlock *goquery.Selection) bool {
-			hits[0].PriceYen = linkedKindlePrice(priceBlock, asin)
-			return hits[0].PriceYen == nil
+			return usePrice(linkedKindlePrice(priceBlock, asin))
 		})
+		if hits[0].PriceYen == nil {
+			hits[0].PriceYen = zeroPrice
+		}
 	}
 	return hits
 }

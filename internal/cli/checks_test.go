@@ -148,3 +148,30 @@ func TestCheckFailsBeforeOpeningStoreWithInvalidDotEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckRejectsMastodonURLWithQueryOrFragmentBeforeSaving(t *testing.T) {
+	for _, suffix := range []string{"?profile=yes", "#profile", "#"} {
+		t.Run(suffix, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			const env = baseEnv + "SLACK_BOT_TOKEN=stub\nSLACK_NOTICE_CHANNEL=stub\nMASTODON_ACCESS_TOKEN=stub\nMASTODON_SERVER=https://m.example/"
+			if err := os.WriteFile(".env", []byte(env+suffix+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			store := storage.NewMemStore()
+			store.Seed(checks.ObjectKeys().CheckerConfig, `{"SaleChecker":{"Enabled":true,"GistID":"sale","GistFilename":"sale.md","SaleThreshold":120,"PointPercent":25,"PriceChangeAmount":100}}`)
+			cli := commands{services: checkServices{
+				openStore: func(context.Context, map[string]string) (storage.ObjectStore, error) { return store, nil },
+				newGist:   func(string) gist.GistUpdater { return nil },
+				newNotifier: func(map[string]string, *slog.Logger) checks.Notifier {
+					t.Fatal("notifier created with invalid URL")
+					return nil
+				},
+			}}
+			var stdout, stderr bytes.Buffer
+			if code := cli.run(t.Context(), []string{"check", "sale"}, &stdout, &stderr); code != 1 ||
+				!strings.Contains(stderr.String(), "MASTODON_SERVER") {
+				t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+			}
+		})
+	}
+}

@@ -178,7 +178,7 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 		for _, author := range book.DedupAuthors(authors) {
 			list = append(list, author.Name)
 		}
-		check = r.checkAuthor
+		check = func(ctx context.Context, author string) error { return r.checkAuthor(ctx, author, list) }
 	case PaperToKindle:
 		targets, err := r.paper.Books(ctx)
 		if err != nil {

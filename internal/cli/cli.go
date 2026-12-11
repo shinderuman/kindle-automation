@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
 	"github.com/shinderuman/kindle-automation/internal/amazon"
@@ -30,7 +30,7 @@ type catalog interface {
 
 type commands struct {
 	catalog    catalog
-	confirmAge func(io.Writer) bool
+	confirmAge func(context.Context, io.Writer) bool
 	services   checkServices
 }
 
@@ -38,8 +38,8 @@ func Run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cli := commands{
-		confirmAge: func(output io.Writer) bool {
-			return confirmAmazonAge(os.Stdin, output)
+		confirmAge: func(ctx context.Context, output io.Writer) bool {
+			return confirmAmazonAge(ctx, os.Stdin, output)
 		},
 		services: checkServices{
 			openStore:   openS3Store,
@@ -94,8 +94,13 @@ func (c commands) product(ctx context.Context, args []string, stdout, stderr io.
 	client := c.amazonCatalog(stderr)
 	product, err := client.Product(ctx, asin)
 	var verification *amazon.AgeVerification
-	if errors.As(err, &verification) && c.confirmAge(stderr) {
-		product, err = client.ConfirmAge(ctx, asin, verification)
+	if errors.As(err, &verification) && c.confirmAge != nil {
+		accepted := c.confirmAge(ctx, stderr)
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if accepted {
+			product, err = client.ConfirmAge(ctx, asin, verification)
+		}
 	}
 	return writeResult(stdout, stderr, product, err)
 }
@@ -133,11 +138,38 @@ func writeResult(stdout, stderr io.Writer, result any, err error) int {
 	return 0
 }
 
-func confirmAmazonAge(input *os.File, output io.Writer) bool {
+func confirmAmazonAge(ctx context.Context, input *os.File, output io.Writer) bool {
 	if !term.IsTerminal(int(input.Fd())) {
 		return false
 	}
 	fmt.Fprint(output, "Amazon.co.jpの年齢確認です。18歳以上で、このセッションの確認済み状態をMacに保存する方は yes と入力してください: ")
-	answer, err := bufio.NewReader(input).ReadString('\n')
-	return err == nil && strings.TrimSpace(answer) == "yes"
+	return readAgeConfirmation(ctx, int(input.Fd()))
+}
+
+func readAgeConfirmation(ctx context.Context, fd int) bool {
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	var answer strings.Builder
+	var input [128]byte
+	for ctx.Err() == nil {
+		ready, err := unix.Poll(poll, 100)
+		if err == unix.EINTR || err == nil && ready == 0 {
+			continue
+		}
+		if err != nil || poll[0].Revents&unix.POLLIN == 0 || ctx.Err() != nil {
+			return false
+		}
+		n, err := unix.Read(fd, input[:])
+		if err == unix.EINTR || err == unix.EAGAIN {
+			continue
+		}
+		if err != nil || n == 0 {
+			return false
+		}
+		line, _, complete := strings.Cut(string(input[:n]), "\n")
+		answer.WriteString(line)
+		if complete {
+			return ctx.Err() == nil && strings.TrimSpace(answer.String()) == "yes"
+		}
+	}
+	return false
 }

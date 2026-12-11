@@ -49,6 +49,24 @@ func TestKindlePurchaseUsesBuyBoxPriceAndHandlesMissingCoupon(t *testing.T) {
 	}
 }
 
+func TestProductUsesPaidKindlePriceAfterZeroInBuyBox(t *testing.T) {
+	const page = `<link rel="canonical" href="/dp/B08VW446VD">
+<h1 id="productTitle">作品</h1><div id="bylineInfo">形式: Kindle版</div>
+<div id="combinedBuyBox">
+<span class="apex-pricetopay-accessibility-label" data-asin="B08VW446VD">￥0</span>
+<div data-csa-c-asin="B0GT2KKGD7"><span class="apex-pricetopay-accessibility-label">￥814</span></div>
+</div>
+<div id="tmm-grid-swatch-KINDLE"><span class="slot-extraMessage">￥792で購入</span></div>`
+	product, err := serve(200, "", page).Product(t.Context(), "B08VW446VD")
+	if err != nil || product.PriceYen == nil || *product.PriceYen != 792 {
+		t.Fatalf("product=%+v error=%v", product, err)
+	}
+	product, err = serve(200, "", strings.ReplaceAll(page, "￥792で購入", "")).Product(t.Context(), "B08VW446VD")
+	if err != nil || product.PriceYen != nil {
+		t.Fatalf("zero-only product=%+v error=%v", product, err)
+	}
+}
+
 func TestPaperISBNAndEditionAreIndependentOfASIN(t *testing.T) {
 	const page = `<link rel="canonical" href="/dp/B0GT2KKGD7">
 <h1 id="productTitle">作品</h1><div id="bylineInfo">形式: コミック</div>
@@ -89,7 +107,7 @@ func TestSearchKeepsMixedEditionsAndParsesFutureKindlePrice(t *testing.T) {
 	client := serve(200, "", page)
 	transport := client.http.Transport
 	client.http.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
-		const want = "k=%E7%AF%A0%E6%B5%A6%20%E7%9F%A5%E8%9E%BA&i=stripbooks"
+		const want = "k=%E7%AF%A0%E6%B5%A6%20%E7%9F%A5%E8%9E%BA&i=stripbooks&s=date-desc-rank"
 		if req.URL.RawQuery != want {
 			t.Errorf("raw query = %q, want %q", req.URL.RawQuery, want)
 		}
@@ -191,6 +209,42 @@ func TestSearchSeparatesUnlinkedAuthorFromSeller(t *testing.T) {
 	if err != nil || len(hits) != 1 || len(hits[0].Authors) != 1 || hits[0].Authors[0] != "Cuvie" ||
 		hits[0].PriceYen == nil || *hits[0].PriceYen != 792 {
 		t.Fatalf("hits = %+v, error = %v", hits, err)
+	}
+}
+
+func TestSearchWithoutTitleWrapperKeepsMetadataAndPaidPrice(t *testing.T) {
+	const page = `<div class="s-main-slot"><div data-component-type="s-search-result" data-asin="B0HN1P7RV5">
+	<h2>作品</h2><div class="a-row"><span class="a-size-base">Cuvie</span></div>
+	<span class="a-size-base a-color-secondary a-text-normal">2026/12/18</span>
+	<span data-csa-c-buying-option-type="KINDLE_ALC" data-csa-c-asin="B0HN1P7RV5" data-csa-c-price-to-pay="0"></span>
+	<div data-cy="price-recipe"><a href="/dp/B0HN1P7RV5">Kindle版</a>
+	<span class="a-price"><span class="a-offscreen">￥792</span></span></div></div></div>`
+	hits, err := serve(200, "", page).Search(t.Context(), "Cuvie", "kindle")
+	if err != nil || len(hits) != 1 || !slices.Equal(hits[0].Authors, []string{"Cuvie"}) ||
+		hits[0].ReleaseDate != "2026-12-18" || hits[0].PriceYen == nil || *hits[0].PriceYen != 792 {
+		t.Fatalf("hits=%+v error=%v", hits, err)
+	}
+}
+
+func TestBylineExtractsLongestKnownFormat(t *testing.T) {
+	for label, want := range map[string]string{
+		"単行本（ソフトカバー） 153ページ":                        "単行本（ソフトカバー）",
+		"Kindle Edition 153ページ":                     "Kindle Edition",
+		"unknown " + strings.Repeat("data ", 16000): "unknown " + strings.Repeat("data ", 16000),
+	} {
+		if got := bylineFormatLabel(label); got != want {
+			t.Errorf("label length=%d got length=%d want length=%d", len(label), len(got), len(want))
+		}
+	}
+}
+
+func TestDuplicateSearchCardsPreferPurchasePriceOverZero(t *testing.T) {
+	const card = `<div data-component-type="s-search-result" data-asin="B0HN1P7RV5"><h2>作品</h2>
+<span data-csa-c-buying-option-type="KINDLE_ALC" data-csa-c-asin="B0HN1P7RV5" data-csa-c-price-to-pay="PRICE"></span></div>`
+	page := `<div class="s-main-slot">` + strings.Replace(card, "PRICE", "0", 1) + strings.Replace(card, "PRICE", "792", 1) + "</div>"
+	hits, err := serve(200, "", page).Search(t.Context(), "Cuvie", "kindle")
+	if err != nil || len(hits) != 1 || hits[0].PriceYen == nil || *hits[0].PriceYen != 792 {
+		t.Fatalf("hits=%+v error=%v", hits, err)
 	}
 }
 
@@ -338,6 +392,29 @@ func TestProductRetriesReadFailuresAndHonorsRateLimitBeforeRecovering(t *testing
 	p, err := client.Product(t.Context(), asin)
 	if err != nil || p.ASIN != asin || calls != 4 || !slices.Equal(delays, []time.Duration{time.Second, 8 * time.Second, 4 * time.Second}) {
 		t.Fatalf("product=%+v error=%v requests=%d delays=%v", p, err, calls, delays)
+	}
+}
+
+func TestProductDoesNotRetryBeforeLongRetryAfter(t *testing.T) {
+	for _, header := range []string{"3600", "9999999999999999999999999999999999", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)} {
+		client := serve(429, "", "<h1>Rate limit</h1>")
+		transport := client.http.Transport
+		requests := 0
+		client.http.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+			requests++
+			response, err := transport.RoundTrip(req)
+			response.Header.Set("Retry-After", header)
+			return response, err
+		})
+		client.wait = func(context.Context, time.Duration) error {
+			t.Fatal("unexpected retry wait")
+			return nil
+		}
+		_, err := client.Product(t.Context(), "B08VW446VD")
+		var response responseError
+		if requests != 1 || !errors.As(err, &response) || response.status != http.StatusTooManyRequests {
+			t.Fatalf("Retry-After=%s requests=%d error=%v", header, requests, err)
+		}
 	}
 }
 

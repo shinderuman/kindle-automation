@@ -20,7 +20,7 @@ var (
 	authorRole = regexp.MustCompile(`[（(][^)）]*[)）]`)
 )
 
-func (r *Runner) checkAuthor(ctx context.Context, author string) error {
+func (r *Runner) checkAuthor(ctx context.Context, author string, trackedAuthors []string) error {
 	var failures []error
 	completed := make(map[string]bool)
 	for _, scope := range []string{"kindle", "books"} {
@@ -36,94 +36,111 @@ func (r *Runner) checkAuthor(ctx context.Context, author string) error {
 			if ctx.Err() != nil {
 				return errors.Join(append(failures, ctx.Err())...)
 			}
-			if hit.Position > 10 || completed[hit.ASIN] || !hit.LinkedEdition &&
+			if scope == "kindle" && hit.Position > 10 || completed[hit.ASIN] || !hit.LinkedEdition &&
 				(r.excludesTitle(hit.Title) || len(hit.Authors) > 0 && !authorMatches(author, hit.Authors)) {
 				continue
 			}
-			if err := r.checkReleaseCandidate(ctx, author, hit); err != nil {
+			confirmed, err := r.checkReleaseCandidate(ctx, author, trackedAuthors, hit)
+			if err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", hit.ASIN, err))
 				if amazon.AccessRestricted(err) {
 					return errors.Join(failures...)
 				}
 				continue
 			}
-			completed[hit.ASIN] = true
+			completed[hit.ASIN] = confirmed
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, hit amazon.SearchHit) error {
+func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, trackedAuthors []string, hit amazon.SearchHit) (bool, error) {
 	if hit.Format == "paper" && !hit.LinkedEdition {
 		exists, err := r.paper.Exists(ctx, hit.ASIN)
 		if err != nil || exists {
-			return err
+			return exists, err
 		}
 	}
 	candidate := amazon.Product{
 		Edition: hit.Edition, Title: hit.Title, Authors: hit.Authors,
 		ReleaseDate: hit.ReleaseDate, PriceYen: hit.PriceYen,
 	}
-	if hit.LinkedEdition || hit.Format != "kindle" || hit.ReleaseDate == "" || hit.PriceYen == nil || len(hit.Authors) == 0 {
+	fromProduct := hit.LinkedEdition || hit.Format != "kindle" || hit.ReleaseDate == "" || hit.PriceYen == nil || len(hit.Authors) == 0
+	if fromProduct {
 		var err error
 		candidate, err = r.catalog.Product(ctx, hit.ASIN)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	if !authorMatches(author, candidate.Authors) || r.excludesTitle(candidate.Title) {
-		return nil
+		return fromProduct, nil
 	}
 	if candidate.Format != "paper" && candidate.Format != "kindle" {
-		return nil
+		return fromProduct, nil
 	}
 	price := book.UnknownPrice()
 	if candidate.PriceYen != nil {
 		if *candidate.PriceYen <= r.config.NewReleaseChecker.MinPrice {
-			return nil
+			return fromProduct, nil
 		}
 		price = book.NewPrice(float64(*candidate.PriceYen))
 	}
 	if candidate.Format == "kindle" && !price.Valid() {
-		return fmt.Errorf("purchase price unavailable for Kindle edition")
+		return false, fmt.Errorf("purchase price unavailable for Kindle edition")
 	}
 	date, err := time.Parse(time.DateOnly, candidate.ReleaseDate)
 	if err != nil {
-		return fmt.Errorf("release date unavailable")
+		return false, fmt.Errorf("release date unavailable")
 	}
 	now := r.now()
 	record := r.bookRecord(candidate, date, price, now)
 	if candidate.Format == "paper" {
-		year, month, day := now.In(jst).Date()
-		cutoff := time.Date(year, month, day, 0, 0, 0, 0, jst).AddDate(0, 0, -7)
-		year, month, day = date.In(jst).Date()
-		releaseDay := time.Date(year, month, day, 0, 0, 0, 0, jst)
-		if !releaseDay.After(cutoff) {
-			return nil
+		cutoff := releaseDayJST(now).AddDate(0, 0, -7)
+		if !releaseDayJST(date).After(cutoff) {
+			return true, nil
 		}
 		_, err := r.paper.InsertIfMissing(ctx, record)
-		return err
+		return true, err
+	}
+	pending := candidateWork{Kind: NewRelease, Kindle: storage.BookRecord{Book: record}, Author: author}
+	if fromProduct {
+		release := pending.authorRelease()
+		release.FromProduct = true
+		pending.AuthorRelease = &release
+	}
+	for _, other := range trackedAuthors {
+		if other != author && authorMatches(other, candidate.Authors) {
+			pending.Coauthors = append(pending.Coauthors, other)
+		}
+	}
+	if _, exists := r.journal.state.Pending[record.ASIN]; exists {
+		return true, r.startCandidate(ctx, pending)
 	}
 	wasNotified, err := r.notified.ApplyRetentionAndExists(ctx, record.ASIN, now)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if wasNotified && !r.journal.state.Seen[record.ASIN] {
-		if _, pending := r.journal.state.Pending[record.ASIN]; !pending {
-			if err := r.journal.update(func(state *candidateState) { state.Seen[record.ASIN] = true }); err != nil {
-				return err
-			}
+		if err := r.journal.update(func(state *candidateState) { state.Seen[record.ASIN] = true }); err != nil {
+			return false, err
 		}
 	}
-	if wasNotified || r.journal.state.Seen[record.ASIN] || !date.After(now) {
-		_, _, err := r.authors.ApplyLatestRelease(ctx, author, date, record.Title, book.CleanURL(record.URL))
-		return err
+	if wasNotified || r.journal.state.Seen[record.ASIN] || !releaseDayJST(date).After(now) {
+		_, err := r.applyCandidateAuthors(ctx, pending)
+		return true, err
 	}
 	exists, err := r.upcoming.Exists(ctx, record.ASIN)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return r.startCandidate(ctx, candidateWork{Kind: NewRelease, Kindle: storage.BookRecord{Book: record}, Author: author, UpcomingSaved: exists, Notify: !exists})
+	pending.UpcomingSaved, pending.Notify = exists, !exists
+	return true, r.startCandidate(ctx, pending)
+}
+
+func releaseDayJST(date time.Time) time.Time {
+	year, month, day := date.In(jst).Date()
+	return time.Date(year, month, day, 0, 0, 0, 0, jst)
 }
 
 func (r *Runner) bookRecord(product amazon.Product, release time.Time, price book.Price, now time.Time) book.KindleBook {

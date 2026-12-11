@@ -105,3 +105,45 @@ func TestS3GetReturnsObjectVersion(t *testing.T) {
 		t.Fatalf("object=%+v error=%v", obj, err)
 	}
 }
+
+func TestS3ClassifiesDefiniteWriteRejection(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+		want   bool
+	}{
+		{http.StatusForbidden, "AccessDenied", true},
+		{http.StatusServiceUnavailable, "SlowDown", false},
+		{http.StatusGatewayTimeout, "RequestTimeout", false},
+	} {
+		client := s3.NewFromConfig(aws.Config{
+			Region: "ap-northeast-1", Credentials: aws.AnonymousCredentials{},
+			HTTPClient: s3Doer(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.status, Header: http.Header{},
+					Body: io.NopCloser(strings.NewReader("<Error><Code>" + tc.code + "</Code></Error>")), Request: r}, nil
+			}),
+		}, func(o *s3.Options) { o.UsePathStyle = true })
+		err := NewS3Store(client, "test-bucket").Put(t.Context(), "upcoming", []byte("[]"), PutOptions{IfMatch: `"etag"`})
+		if err == nil || errors.Is(err, ErrWriteRejected) != tc.want {
+			t.Errorf("%s error=%v", tc.code, err)
+		}
+	}
+}
+
+func TestS3PUTCredentialFailureIsDefiniteRejection(t *testing.T) {
+	credentialErr := errors.New("credentials unavailable")
+	client := s3.NewFromConfig(aws.Config{
+		Region: "ap-northeast-1",
+		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+			return aws.Credentials{}, credentialErr
+		}),
+		HTTPClient: s3Doer(func(*http.Request) (*http.Response, error) {
+			t.Fatal("PUT reached HTTP transport without credentials")
+			return nil, nil
+		}),
+	}, func(o *s3.Options) { o.UsePathStyle = true })
+	err := NewS3Store(client, "test-bucket").Put(t.Context(), "upcoming", []byte("[]"), PutOptions{IfMatch: `"etag"`})
+	if !errors.Is(err, credentialErr) || !errors.Is(err, ErrWriteRejected) {
+		t.Fatalf("put error=%v", err)
+	}
+}

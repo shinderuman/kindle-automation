@@ -43,11 +43,25 @@ func mutateBooksWithWrite(ctx context.Context, store ObjectStore, key string, ma
 		if bytes.Equal(body, obj.Body) {
 			return nil
 		}
-		put := func() error { return store.Put(ctx, key, body, PutOptions{IfMatch: obj.ETag}) }
+		var attempted bool
+		var putErr error
+		put := func() error {
+			if !attempted {
+				attempted = true
+				putErr = store.Put(ctx, key, body, PutOptions{IfMatch: obj.ETag})
+			}
+			return putErr
+		}
 		if write == nil {
 			err = put()
 		} else {
 			err = write(obj.revision(), put)
+			if err == nil {
+				err = putErr
+				if !attempted {
+					err = errors.New("write hook did not attempt PUT")
+				}
+			}
 		}
 		if err != nil {
 			if errors.Is(err, ErrPreconditionFailed) && attempt < maxRetry {
@@ -67,7 +81,7 @@ func UpdateOneBook(ctx context.Context, store ObjectStore, key, asin string, upd
 		if idx == -1 {
 			return nil, ErrTargetRemoved
 		}
-		records[idx].Book = update(records[idx].Book)
+		setBookRecord(&records[idx], update(records[idx].Book))
 		return records, nil
 	})
 	if errors.Is(err, ErrTargetRemoved) {
@@ -87,7 +101,7 @@ func UpsertBookRecord(ctx context.Context, store ObjectStore, key string, target
 		}
 		updated := target.Book
 		updated.CreatedAt = records[idx].Book.CreatedAt
-		records[idx].Book = updated
+		setBookRecord(&records[idx], updated)
 		return records, nil
 	})
 }
@@ -95,6 +109,7 @@ func UpsertBookRecord(ctx context.Context, store ObjectStore, key string, target
 func UpsertBookRecordChanged(ctx context.Context, store ObjectStore, key string, target BookRecord) (bool, error) {
 	var changed bool
 	err := mutateBooks(ctx, store, key, defaultMergeRetries, func(records []BookRecord) ([]BookRecord, error) {
+		changed = false
 		idx := findBookIndex(records, target.Book.ASIN)
 		if idx == -1 {
 			changed = true
@@ -105,10 +120,23 @@ func UpsertBookRecordChanged(ctx context.Context, store ObjectStore, key string,
 		if !bookAmazonFieldsEqual(records[idx].Book, updated) {
 			changed = true
 		}
-		records[idx].Book = updated
+		setBookRecord(&records[idx], updated)
 		return records, nil
 	})
-	return changed, err
+	return changed && err == nil, err
+}
+
+func setBookRecord(record *BookRecord, updated book.KindleBook) {
+	if !updated.ReleaseDate.IsZero() {
+		delete(record.Extra, "ReleaseDate")
+	}
+	if updated.CurrentPrice.Valid() {
+		delete(record.Extra, "CurrentPrice")
+	}
+	if updated.MaxPrice.Valid() {
+		delete(record.Extra, "MaxPrice")
+	}
+	record.Book = updated
 }
 
 func bookAmazonFieldsEqual(a, b book.KindleBook) bool {
@@ -146,17 +174,24 @@ func dedupAndSortBookRecords(records []BookRecord) []BookRecord {
 }
 
 func dedupBookRecords(records []BookRecord) []BookRecord {
-	seen := make(map[string]struct{})
+	seen := make(map[string]int)
+	known := knownBookKeys()
 	out := make([]BookRecord, 0, len(records))
 	for _, r := range records {
 		if r.Book.ASIN == "" {
 			out = append(out, r)
 			continue
 		}
-		if _, exists := seen[r.Book.ASIN]; exists {
+		if idx, exists := seen[r.Book.ASIN]; exists {
+			for key, value := range r.Extra {
+				_, modeled := known[key]
+				if _, present := out[idx].Extra[key]; !present && !modeled {
+					out[idx].Extra = withExtra(out[idx].Extra, key, value)
+				}
+			}
 			continue
 		}
-		seen[r.Book.ASIN] = struct{}{}
+		seen[r.Book.ASIN] = len(out)
 		out = append(out, r)
 	}
 	return out

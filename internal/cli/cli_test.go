@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shinderuman/kindle-automation/internal/amazon"
 )
@@ -100,7 +102,7 @@ func TestProductOnlyConfirmsAgeWithConsent(t *testing.T) {
 						return amazon.Product{Edition: amazon.Edition{ASIN: asin}}, nil
 					},
 				},
-				confirmAge: func(io.Writer) bool {
+				confirmAge: func(context.Context, io.Writer) bool {
 					prompts++
 					return consent
 				},
@@ -145,6 +147,33 @@ func TestSearchPassesAuthorAndScopeAndWritesJSON(t *testing.T) {
 				t.Fatalf("exit=%d stdout=%q stderr=%q JSON error=%v", code, stdout.String(), stderr.String(), err)
 			}
 		})
+	}
+}
+
+func TestReadAgeConfirmationAcceptsYesAndReturnsOnCancellation(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	if _, err := writer.WriteString(" yes \n"); err != nil {
+		t.Fatal(err)
+	}
+	if !readAgeConfirmation(t.Context(), int(reader.Fd())) {
+		t.Fatal("yes was rejected")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	result := make(chan bool, 1)
+	go func() { result <- readAgeConfirmation(ctx, int(reader.Fd())) }()
+	select {
+	case accepted := <-result:
+		if accepted {
+			t.Fatal("canceled prompt was accepted")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("prompt remained blocked after cancellation")
 	}
 }
 

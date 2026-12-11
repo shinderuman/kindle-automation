@@ -85,14 +85,24 @@ func texts(s *goquery.Selection) []string {
 }
 
 func formatOf(label string) string {
-	lower := strings.ToLower(strings.NewReplacer("（", "(", "）", ")").Replace(label))
+	lower := normalizeFormatLabel(label)
 	switch {
 	case strings.HasPrefix(lower, "kindle版"), lower == "kindle", lower == "kindle edition", lower == "電子書籍":
 		return kindleFormat
 	case strings.Contains(lower, "(紙)"):
 		return paperFormat
 	}
-	switch strings.ReplaceAll(lower, " ", "") {
+	return compactFormatOf(strings.ReplaceAll(lower, " ", ""))
+}
+
+var formatParentheses = strings.NewReplacer("（", "(", "）", ")")
+
+func normalizeFormatLabel(label string) string {
+	return strings.ToLower(formatParentheses.Replace(label))
+}
+
+func compactFormatOf(label string) string {
+	switch label {
 	case "紙書籍", "コミック", "単行本", "単行本(ソフトカバー)",
 		"文庫", "新書", "雑誌", "大型本", "ムック", "ペーパーバック", "ハードカバー",
 		"paperback", "hardcover":
@@ -182,7 +192,7 @@ func parseProduct(doc *goquery.Document) Product {
 		strings.Contains(nodeText(doc.Find("i.a-icon-addon.newCouponBadge")), "クーポン")
 	switch edition.Format {
 	case kindleFormat:
-		p.PriceYen = kindlePurchasePrice(doc)
+		p.PriceYen = kindlePurchasePrice(doc, asin)
 		for _, selector := range []string{
 			"#Ebooks-desktop-KINDLE_ALC-prices #aip-buybox-display-text, #Ebooks-desktop-KINDLE_ALC-prices-loyaltyPoints, #Ebooks-mobile-KINDLE_ALC-prices-loyaltyPoints",
 			"#tmm-grid-swatch-KINDLE .slot-buyingPoints",
@@ -210,15 +220,26 @@ func bylineText(byline *goquery.Selection) string {
 }
 
 func bylineFormatLabel(label string) string {
-	for prefix := label; ; {
-		if formatOf(prefix) != unknownFormat {
-			return prefix
-		}
-		last := strings.LastIndexByte(prefix, ' ')
-		if last == -1 {
+	if formatOf(label) != unknownFormat {
+		return label
+	}
+	var compact strings.Builder
+	var offset, match int
+	for word := range strings.SplitSeq(label, " ") {
+		compact.WriteString(normalizeFormatLabel(word))
+		if compact.Len() > len("単行本(ソフトカバー)") {
 			break
 		}
-		prefix = prefix[:last]
+		offset += len(word)
+		candidate := compact.String()
+		if compactFormatOf(candidate) != unknownFormat || candidate == "kindle" || candidate == "電子書籍" ||
+			candidate == "kindleedition" && strings.EqualFold(label[:offset], "kindle edition") {
+			match = offset
+		}
+		offset++
+	}
+	if match > 0 {
+		return label[:match]
 	}
 	return label
 }
@@ -272,17 +293,22 @@ func swatchASIN(swatch *goquery.Selection, primaryASIN string) string {
 	return asinFromLink(href)
 }
 
-func kindlePurchasePrice(doc *goquery.Document) *int {
-	if price := firstAmount(doc.Find("#combinedBuyBox #KindleALCLegacy_feature_div .a-expander-prompt"), purchasePattern, false); price != nil {
+func kindlePurchasePrice(doc *goquery.Document, asin string) *int {
+	priceNodes := func(selector string) *goquery.Selection {
+		return doc.Find(selector).FilterFunction(func(_ int, node *goquery.Selection) bool {
+			return matchesPriceASIN(node.AddSelection(node.ParentsFiltered(priceASINSelector)), asin)
+		})
+	}
+	if price := firstAmount(priceNodes("#combinedBuyBox #KindleALCLegacy_feature_div .a-expander-prompt"), purchasePattern, true); price != nil {
 		return price
 	}
-	if price := firstAmount(doc.Find("#combinedBuyBox .apex-pricetopay-accessibility-label"), yenPattern, false); price != nil {
+	if price := firstAmount(priceNodes("#combinedBuyBox .apex-pricetopay-accessibility-label"), yenPattern, true); price != nil {
 		return price
 	}
-	if price := firstAmount(doc.Find("#tmm-grid-swatch-KINDLE .slot-extraMessage"), purchasePattern, false); price != nil {
+	if price := firstAmount(priceNodes("#tmm-grid-swatch-KINDLE .slot-extraMessage"), purchasePattern, true); price != nil {
 		return price
 	}
-	return firstAmount(doc.Find("#tmm-grid-swatch-KINDLE .slot-price, #kindle-price"), exactYenPattern, true)
+	return firstAmount(priceNodes("#tmm-grid-swatch-KINDLE .slot-price, #kindle-price"), exactYenPattern, true)
 }
 
 func paperPurchasePrice(doc *goquery.Document, asin string) *int {

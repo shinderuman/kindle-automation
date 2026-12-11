@@ -26,6 +26,7 @@ const (
 	acceptHTML = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
 
 	maxFetchRetries = 3
+	maxRetryWait    = 15 * time.Second
 )
 
 type Client struct {
@@ -146,7 +147,7 @@ func (c *Client) Search(ctx context.Context, author, scope string) ([]SearchHit,
 	case "kindle":
 		path += "&i=digital-text&rh=n%3A2250738051&s=date-desc-rank"
 	case "books":
-		path += "&i=stripbooks"
+		path += "&i=stripbooks&s=date-desc-rank"
 	default:
 		return nil, fmt.Errorf("invalid search scope %q", scope)
 	}
@@ -164,6 +165,7 @@ func (c *Client) Search(ctx context.Context, author, scope string) ([]SearchHit,
 
 func (c *Client) fetch(ctx context.Context, path string) (*goquery.Document, responseError, error) {
 	var reloadErr error
+	var waited time.Duration
 	for attempt := 0; ; attempt++ {
 		doc, response, err := c.fetchOnce(ctx, path)
 		if err == nil {
@@ -184,9 +186,13 @@ func (c *Client) fetch(ctx context.Context, path string) (*goquery.Document, res
 			reloadErr = err
 			delay = *response.reload
 		}
+		if delay > maxRetryWait-waited {
+			return nil, response, err
+		}
 		if err := c.wait(ctx, delay); err != nil {
 			return nil, response, err
 		}
+		waited += delay
 	}
 }
 
@@ -265,10 +271,15 @@ func (c *Client) fetchOnce(ctx context.Context, path string) (*goquery.Document,
 }
 
 func retryAfterDelay(value string) time.Duration {
+	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0
 	}
-	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+	if strings.Trim(value, "0123456789") == "" {
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || seconds > uint64(maxRetryWait/time.Second) {
+			return maxRetryWait + time.Second
+		}
 		return time.Duration(seconds) * time.Second
 	}
 	if date, err := http.ParseTime(value); err == nil {

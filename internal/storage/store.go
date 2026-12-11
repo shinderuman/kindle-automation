@@ -20,6 +20,8 @@ func (o Object) revision() string {
 
 var ErrPreconditionFailed = errors.New("precondition failed")
 
+var ErrWriteRejected = errors.New("write rejected")
+
 var ErrObjectNotFound = errors.New("object not found")
 
 var ErrTargetChanged = errors.New("target changed")

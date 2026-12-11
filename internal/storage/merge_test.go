@@ -173,8 +173,78 @@ func TestMutateBooks_FailsAfterMaxRetries(t *testing.T) {
 	err := mutateBooks(context.Background(), store, "k", 3, func(records []BookRecord) ([]BookRecord, error) {
 		return append(records, BookRecord{Book: book.KindleBook{ASIN: "B0FX3X569X"}}), nil
 	})
-	if err == nil {
-		t.Fatal("mutateBooks should fail after max retries")
+	if !errors.Is(err, ErrPreconditionFailed) || store.conflicts != 6 {
+		t.Fatalf("put attempts=%d error=%v", 10-store.conflicts, err)
+	}
+}
+
+func TestBookWriteHookCannotSkipOrHideFailedPut(t *testing.T) {
+	for _, callPut := range []bool{false, true} {
+		store := &flakyStore{MemStore: NewMemStore(), conflicts: 10, conflictKey: "k"}
+		store.Seed("k", "[]")
+		b := book.KindleBook{ASIN: "B0GT2KKGD7"}
+		inserted, err := NewBookFileStore(store, "k").InsertIfMissingWithWrite(t.Context(), b, func(_ string, put func() error) error {
+			if callPut {
+				_ = put()
+			}
+			return nil
+		})
+		if inserted || err == nil || callPut && !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("callPut=%v inserted=%v error=%v", callPut, inserted, err)
+		}
+	}
+}
+
+func TestBookUpdateKeepsMalformedPricesAndDuplicateManualFields(t *testing.T) {
+	store := NewMemStore()
+	store.Seed("k", `[{"ASIN":"B0OTHER001","Title":"first","CurrentPrice":"759","MaxPrice":{"manual":true}},
+		{"ASIN":"B0OTHER001","Title":"second","Memo":"only in duplicate"},
+		{"ASIN":"B0TARGET01","CurrentPrice":"600"}]`)
+	s := NewBookFileStore(store, "k")
+	if _, err := s.UpdateOneBook(t.Context(), "B0TARGET01", func(b book.KindleBook) book.KindleBook {
+		b.CurrentPrice = book.NewPrice(500)
+		return b
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r, exists, err := s.Record(t.Context(), "B0OTHER001")
+	if err != nil || !exists || r.Book.Title != "first" || string(r.Extra["CurrentPrice"]) != `"759"` ||
+		string(r.Extra["Memo"]) != `"only in duplicate"` || !bytes.Contains(r.Extra["MaxPrice"], []byte(`"manual"`)) {
+		t.Fatalf("record=%+v error=%v", r, err)
+	}
+	updated, exists, err := s.Record(t.Context(), "B0TARGET01")
+	if err != nil || !exists || updated.Book.CurrentPrice.Yen() != 500 || updated.Extra["CurrentPrice"] != nil {
+		t.Fatalf("updated=%+v exists=%v error=%v", updated, exists, err)
+	}
+}
+
+func TestUpsertChangedReplacesMalformedDate(t *testing.T) {
+	store := NewMemStore()
+	store.Seed("k", `[{"ASIN":"B0TARGET01","ReleaseDate":"not-a-date","Memo":"manual"}]`)
+	s := NewBookFileStore(store, "k")
+	changed, err := s.UpsertChanged(t.Context(), book.KindleBook{ASIN: "B0TARGET01", ReleaseDate: futureRelease})
+	if err != nil || !changed {
+		t.Fatalf("changed=%v error=%v", changed, err)
+	}
+	r, exists, err := s.Record(t.Context(), "B0TARGET01")
+	if err != nil || !exists || !r.Book.ReleaseDate.Equal(futureRelease) || string(r.Extra["Memo"]) != `"manual"` {
+		t.Fatalf("record=%+v error=%v", r, err)
+	}
+}
+
+type storeSavingCompetingBook struct{ *MemStore }
+
+func (s storeSavingCompetingBook) Put(ctx context.Context, key string, content []byte, opts PutOptions) error {
+	s.Seed(key, string(content))
+	return s.MemStore.Put(ctx, key, content, opts)
+}
+
+func TestUpsertChangedUsesFinalRetryResult(t *testing.T) {
+	store := storeSavingCompetingBook{NewMemStore()}
+	store.Seed("k", "[]")
+	changed, err := NewBookFileStore(store, "k").UpsertChanged(t.Context(), book.KindleBook{ASIN: "B0TARGET01"})
+	if err != nil || changed {
+		t.Fatalf("changed=%v error=%v", changed, err)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sort"
 	"time"
 
 	"github.com/shinderuman/kindle-automation/internal/domain/book"
@@ -28,13 +29,15 @@ var errBookAlreadyExists = errors.New("book already exists")
 
 func (r BookRecord) Matches(other BookRecord) bool {
 	return bookAmazonFieldsEqual(r.Book, other.Book) && r.Book.CreatedAt.Equal(other.Book.CreatedAt) &&
-		maps.EqualFunc(r.Extra, other.Extra, func(a, b json.RawMessage) bool {
-			if bytes.Equal(a, b) {
-				return true
-			}
-			var left, right bytes.Buffer
-			return json.Compact(&left, a) == nil && json.Compact(&right, b) == nil && bytes.Equal(left.Bytes(), right.Bytes())
-		})
+		maps.EqualFunc(r.Extra, other.Extra, sameJSONValue)
+}
+
+func sameJSONValue(a, b json.RawMessage) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	var left, right bytes.Buffer
+	return json.Compact(&left, a) == nil && json.Compact(&right, b) == nil && bytes.Equal(left.Bytes(), right.Bytes())
 }
 
 func NewBookFileStore(store ObjectStore, key string) *BookFileStore {
@@ -43,6 +46,29 @@ func NewBookFileStore(store ObjectStore, key string) *BookFileStore {
 
 func (s *BookFileStore) UpdateOneBook(ctx context.Context, asin string, update func(book.KindleBook) book.KindleBook) (bool, error) {
 	return UpdateOneBook(ctx, s.store, s.key, asin, update)
+}
+
+func (s *BookFileStore) FillMissingPrice(ctx context.Context, checked BookRecord, price book.Price) (BookRecord, error) {
+	updated := checked
+	if checked.Book.CurrentPrice.Valid() || checked.Extra["CurrentPrice"] != nil {
+		return updated, nil
+	}
+	updated.Book.CurrentPrice = price
+	if !checked.Book.MaxPrice.Valid() && checked.Extra["MaxPrice"] == nil {
+		updated.Book.MaxPrice = price
+	}
+	err := mutateBooks(ctx, s.store, s.key, defaultMergeRetries, func(records []BookRecord) ([]BookRecord, error) {
+		if err := checkBookRecords(records, checked); err != nil {
+			return nil, err
+		}
+		for i := range records {
+			if records[i].Book.ASIN == checked.Book.ASIN {
+				records[i].Book = updated.Book
+			}
+		}
+		return records, nil
+	})
+	return updated, err
 }
 
 func (s *BookFileStore) Upsert(ctx context.Context, b book.KindleBook) error {
@@ -85,7 +111,7 @@ func (s *BookFileStore) ApplyRetentionAndExists(ctx context.Context, asin string
 			if r.Book.ASIN == asin {
 				exists = true
 			}
-			if r.Book.ReleaseDate.After(now) {
+			if r.Book.ReleaseDate.IsZero() || r.Book.ReleaseDate.After(now) {
 				kept = append(kept, r)
 			}
 		}
@@ -112,19 +138,38 @@ func (s *BookFileStore) DeleteIfUnchanged(ctx context.Context, checked BookRecor
 
 func (s *BookFileStore) DeleteIfUnchangedWithWrite(ctx context.Context, checked BookRecord, write func(string, func() error) error) error {
 	err := mutateBooksWithWrite(ctx, s.store, s.key, defaultMergeRetries, func(records []BookRecord) ([]BookRecord, error) {
-		idx := findBookIndex(records, checked.Book.ASIN)
-		if idx == -1 {
-			return nil, ErrTargetRemoved
+		if err := checkBookRecords(records, checked); err != nil {
+			return nil, err
 		}
-		if !records[idx].Matches(checked) {
-			return nil, fmt.Errorf("paper book changed since edition was checked: %s: %w", checked.Book.ASIN, ErrTargetChanged)
+		kept := make([]BookRecord, 0, len(records))
+		for _, record := range records {
+			if record.Book.ASIN != checked.Book.ASIN {
+				kept = append(kept, record)
+			}
 		}
-		return append(records[:idx], records[idx+1:]...), nil
+		return kept, nil
 	}, write)
 	if errors.Is(err, ErrTargetRemoved) {
 		return nil
 	}
 	return err
+}
+
+func checkBookRecords(records []BookRecord, checked BookRecord) error {
+	var found bool
+	for _, record := range records {
+		if record.Book.ASIN != checked.Book.ASIN {
+			continue
+		}
+		found = true
+		if !record.Matches(checked) {
+			return fmt.Errorf("book %s: %w", checked.Book.ASIN, ErrTargetChanged)
+		}
+	}
+	if !found {
+		return ErrTargetRemoved
+	}
+	return nil
 }
 
 func (s *BookFileStore) Books(ctx context.Context) ([]book.KindleBook, error) {
@@ -307,20 +352,44 @@ func bookExists(ctx context.Context, store ObjectStore, key, asin string) (bool,
 }
 
 func sortAuthorRecords(records []AuthorRecord) []AuthorRecord {
-	byName := make(map[string]AuthorRecord, len(records))
-	authors := make([]book.Author, 0, len(records))
+	byName := make(map[string][]int, len(records))
+	out := make([]AuthorRecord, 0, len(records))
 	for _, r := range records {
-		if _, exists := byName[r.Author.Name]; !exists {
-			byName[r.Author.Name] = r
-			authors = append(authors, r.Author)
+		if r.Author.Name != "" {
+			group := byName[r.Author.Name]
+			merged := false
+			for _, i := range group {
+				if mergeAuthorRecord(&out[i], r) {
+					merged = true
+					break
+				}
+			}
+			if merged {
+				continue
+			}
+			byName[r.Author.Name] = append(group, len(out))
 		}
-	}
-	sorted := book.SortAuthors(book.DedupAuthors(authors))
-	out := make([]AuthorRecord, 0, len(sorted))
-	for _, a := range sorted {
-		r := byName[a.Name]
-		r.Author = a
 		out = append(out, r)
 	}
+	sort.SliceStable(out, func(i, j int) bool { return book.AuthorBefore(out[i].Author, out[j].Author) })
 	return out
+}
+
+func mergeAuthorRecord(first *AuthorRecord, next AuthorRecord) bool {
+	a, b := first.Author, next.Author
+	if a.URL != b.URL || a.LatestReleaseTitle != b.LatestReleaseTitle || a.LatestReleaseURL != b.LatestReleaseURL ||
+		!a.LatestReleaseDate.Equal(b.LatestReleaseDate) {
+		return false
+	}
+	for key, value := range next.Extra {
+		if existing, present := first.Extra[key]; present && !sameJSONValue(existing, value) {
+			return false
+		}
+	}
+	for key, value := range next.Extra {
+		if _, present := first.Extra[key]; !present {
+			first.Extra = withExtra(first.Extra, key, value)
+		}
+	}
+	return true
 }

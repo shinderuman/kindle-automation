@@ -105,6 +105,75 @@ func TestSaleUpdatesOnlyTrackedPriceHistoryAndPublishesSale(t *testing.T) {
 	}
 }
 
+func TestSaleUsesPreviousPriceWhenMaxPriceIsMissing(t *testing.T) {
+	store, keys := checkFixtures()
+	const asin = "B08VW446VD"
+	store.Seed(keys.Unprocessed, `[{"ASIN":"B08VW446VD","Title":"作品","CurrentPrice":660}]`)
+	price := 400
+	runner, out := testRunner(store, keys, testCatalog{products: map[string]amazon.Product{
+		asin: {Edition: amazon.Edition{ASIN: asin, Format: "kindle"}, PriceYen: &price},
+	}})
+	runner.config.SaleChecker.PriceChangeAmount = 300
+	if err := runner.Run(t.Context(), Sale); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.messages) != 1 || !strings.Contains(out.messages[0], "260円") {
+		t.Fatalf("notifications=%v", out.messages)
+	}
+}
+
+func TestNewReleaseRechecksEditionAfterCardPriceExcluded(t *testing.T) {
+	store, keys := checkFixtures()
+	hit := sampleKindleHit()
+	product := amazon.Product{Edition: hit.Edition, Title: hit.Title, Authors: hit.Authors, ReleaseDate: hit.ReleaseDate, PriceYen: hit.PriceYen}
+	price := 99
+	hit.PriceYen = &price
+	link := amazon.SearchHit{Edition: hit.Edition, LinkedEdition: true}
+	runner, out := testRunner(store, keys, testCatalog{
+		products: map[string]amazon.Product{hit.ASIN: product},
+		hits:     map[string][]amazon.SearchHit{"kindle": {hit}, "books": {link}},
+	})
+	if err := runner.Run(t.Context(), NewRelease); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustObject(t, store, keys.Upcoming); !strings.Contains(got, `"CurrentPrice": 773`) || len(out.messages) != 1 {
+		t.Fatalf("upcoming=%s notifications=%v", got, out.messages)
+	}
+}
+
+func TestNewReleaseDoesNotQueueKindleOnReleaseDayInJST(t *testing.T) {
+	store, keys := checkFixtures()
+	hit := sampleKindleHit()
+	runner, out := testRunner(store, keys, testCatalog{hits: map[string][]amazon.SearchHit{"kindle": {hit}}})
+	runner.now = func() time.Time { return time.Date(2026, 12, 18, 0, 0, 0, 0, jst) }
+	if err := runner.Run(t.Context(), NewRelease); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustObject(t, store, keys.Upcoming); got != "[]" || len(out.messages) != 0 ||
+		!strings.Contains(mustObject(t, store, keys.Authors), `"LatestReleaseDate": "2026-12-18T00:00:00Z"`) {
+		t.Fatalf("upcoming=%s notifications=%v", got, out.messages)
+	}
+}
+
+func TestNewReleaseChecksBooksBeyondFirstTenResults(t *testing.T) {
+	store, keys := checkFixtures()
+	const asin = "B0GT2KKGD7"
+	paper := amazon.Product{
+		Edition: amazon.Edition{ASIN: asin, Format: "paper"}, Title: "紙の新刊",
+		Authors: []string{"篠浦知螺"}, ReleaseDate: "2026-12-18",
+	}
+	runner, out := testRunner(store, keys, testCatalog{
+		products: map[string]amazon.Product{asin: paper},
+		hits:     map[string][]amazon.SearchHit{"books": {{Edition: paper.Edition, Title: paper.Title, Position: 11}}},
+	})
+	if err := runner.Run(t.Context(), NewRelease); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustObject(t, store, keys.Paper); !strings.Contains(got, asin) || len(out.messages) != 0 {
+		t.Fatalf("paper=%s notifications=%v", got, out.messages)
+	}
+}
+
 func TestNewReleaseUsesBothSearchDepartmentsAndPreservesS3Contracts(t *testing.T) {
 	store, keys := checkFixtures()
 	price := 773
@@ -171,17 +240,21 @@ type failPutOnce struct {
 	storage.ObjectStore
 	key    string
 	failed bool
+	cause  error
 }
 
 func (s *failPutOnce) Put(ctx context.Context, key string, data []byte, opts storage.PutOptions) error {
 	if s.key == key && !s.failed {
 		s.failed = true
-		return errors.New("simulated write failure")
+		if s.cause != nil {
+			return s.cause
+		}
+		return storage.ErrWriteRejected
 	}
 	return s.ObjectStore.Put(ctx, key, data, opts)
 }
 
-func TestPaperConversionReconcilesPartialS3WriteBeforeRemovingSource(t *testing.T) {
+func TestPaperConversionReconcilesPartialS3WriteAndKeepsSource(t *testing.T) {
 	store, keys := checkFixtures()
 	store.Seed(keys.Paper, `[{"ASIN":"B0GT2KKGD7","Title":"紙の本","ReleaseDate":"2026-12-18T00:00:00Z","CurrentPrice":0,"URL":"https://www.amazon.co.jp/dp/B0GT2KKGD7"}]`)
 	paperPrice, kindlePrice := 814, 773
@@ -204,12 +277,12 @@ func TestPaperConversionReconcilesPartialS3WriteBeforeRemovingSource(t *testing.
 	if err := runner.Run(context.Background(), PaperToKindle); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustObject(t, store, keys.Paper); strings.Contains(got, paper.ASIN) {
-		t.Errorf("paper source remained: %s", got)
+	if got := mustObject(t, store, keys.Paper); !strings.Contains(got, paper.ASIN) || !strings.Contains(got, `"CurrentPrice": 814`) {
+		t.Errorf("paper source or its confirmed price missing: %s", got)
 	}
 	if content := mustObject(t, store, keys.Upcoming); !strings.Contains(content, kindle.ASIN) || strings.Contains(content, earlier.ASIN) ||
 		!strings.Contains(mustObject(t, store, keys.Notified), kindle.ASIN) ||
-		len(outputs.messages) != 1 || !slices.Contains(strings.Split(outputs.published["paper"], "\n"), "## 合計 0冊") {
+		len(outputs.messages) != 1 || !slices.Contains(strings.Split(outputs.published["paper"], "\n"), "## 合計 1冊") {
 		t.Errorf("retry outputs = %+v", outputs)
 	}
 }

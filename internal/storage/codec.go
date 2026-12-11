@@ -60,8 +60,8 @@ func (r *BookRecord) UnmarshalJSON(data []byte) error {
 	r.Book.ASIN = pickString(m["ASIN"])
 	r.Book.Title = pickString(m["Title"])
 	r.Book.ReleaseDate, r.Extra = pickDateOrExtra(m["ReleaseDate"], "ReleaseDate", r.Extra)
-	r.Book.CurrentPrice = book.NewPrice(pickFloat(m["CurrentPrice"]))
-	r.Book.MaxPrice = book.NewPrice(pickFloat(m["MaxPrice"]))
+	r.Book.CurrentPrice, r.Extra = pickPriceOrExtra(m["CurrentPrice"], "CurrentPrice", r.Extra)
+	r.Book.MaxPrice, r.Extra = pickPriceOrExtra(m["MaxPrice"], "MaxPrice", r.Extra)
 	r.Book.URL = pickString(m["URL"])
 	r.Book.CreatedAt, r.Extra = pickDateOrExtra(m["CreatedAt"], "CreatedAt", r.Extra)
 	return nil
@@ -276,15 +276,15 @@ func pickDateOrExtra(raw json.RawMessage, key string, extra map[string]json.RawM
 	return time.Time{}, withExtra(extra, key, raw)
 }
 
-func pickFloat(raw json.RawMessage) float64 {
+func pickPriceOrExtra(raw json.RawMessage, key string, extra map[string]json.RawMessage) (book.Price, map[string]json.RawMessage) {
 	if len(raw) == 0 {
-		return 0
+		return book.UnknownPrice(), extra
 	}
 	var f float64
 	if err := json.Unmarshal(raw, &f); err != nil {
-		return 0
+		return book.UnknownPrice(), withExtra(extra, key, raw)
 	}
-	return f
+	return book.NewPrice(f), extra
 }
 
 func pickExtra(m map[string]json.RawMessage, known map[string]struct{}) map[string]json.RawMessage {

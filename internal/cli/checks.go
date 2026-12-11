@@ -103,8 +103,9 @@ func (c commands) executeCheck(ctx context.Context, command string, kind checks.
 		}
 	}
 	mastodon, err := url.Parse(env["MASTODON_SERVER"])
-	if err != nil || mastodon.Scheme != "https" || mastodon.Hostname() == "" || mastodon.User != nil {
-		return fmt.Errorf("MASTODON_SERVER must be an HTTPS URL without user info")
+	if err != nil || mastodon.Scheme != "https" || mastodon.Hostname() == "" || mastodon.User != nil ||
+		mastodon.ForceQuery || mastodon.RawQuery != "" || strings.Contains(env["MASTODON_SERVER"], "#") {
+		return fmt.Errorf("MASTODON_SERVER must be an HTTPS URL without user info, query, or fragment")
 	}
 	notifier := c.services.newNotifier(env, logger)
 	runner := checks.New(store, keys, c.amazonCatalog(stderr), settings, keywords, notifier, updater, env["AMAZON_PARTNER_TAG"], logger, journal)
