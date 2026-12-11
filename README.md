@@ -30,6 +30,6 @@ go build -o kindle-automation ./cmd/kindle-automation
 | --- | --- |
 | `sale` | `unprocessed_asins.json` の価格履歴を更新し、価格差・ポイント・還元率・クーポンまたは価格変動を通知する |
 | `new-release` | 作者ごとにKindleストアと本ストアを検索して最新作を更新する。未通知の将来発売Kindleは `notified_asins.json` と `upcoming_asins.json`、条件を満たす紙書籍は `paper_books_asins.json` に保存する |
-| `paper-to-kindle` | 紙書籍ページの版別リンクから同じJST発売日のKindle版を確認し、候補を保存する。紙書籍の待機レコードは保持する |
+| `paper-to-kindle` | 紙書籍ページの版別リンクから同じJST発売日のKindle版を確認し、候補を保存する。紙書籍の元データはS3に保持する。変換を確認できた行は待機Gistと次回のAmazon取得対象から外し、紙書籍行の編集やKindle版の登録状態の変化があれば再確認する |
 
 S3の閾値・除外語・Gist設定は `checker_configs.json` と `excluded_title_keywords.json` を参照します。既存のオブジェクトキー、JSONフィールド、手動編集を維持し、ETagで更新競合を検出します。セール追跡への追加は従来どおり手動です。発売日当日の通知は既存の `release-notifier` が担当します。

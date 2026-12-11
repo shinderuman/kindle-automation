@@ -197,7 +197,7 @@ func parseProduct(doc *goquery.Document) Product {
 			"#Ebooks-desktop-KINDLE_ALC-prices #aip-buybox-display-text, #Ebooks-desktop-KINDLE_ALC-prices-loyaltyPoints, #Ebooks-mobile-KINDLE_ALC-prices-loyaltyPoints",
 			"#tmm-grid-swatch-KINDLE .slot-buyingPoints",
 		} {
-			if p.Points = firstAmount(doc.Find(selector), pointPattern, false); p.Points != nil {
+			if p.Points = firstProductOfferAmount(doc.Find(selector), asin, pointPattern, false); p.Points != nil {
 				break
 			}
 		}
@@ -294,21 +294,66 @@ func swatchASIN(swatch *goquery.Selection, primaryASIN string) string {
 }
 
 func kindlePurchasePrice(doc *goquery.Document, asin string) *int {
-	priceNodes := func(selector string) *goquery.Selection {
-		return doc.Find(selector).FilterFunction(func(_ int, node *goquery.Selection) bool {
-			return matchesPriceASIN(node.AddSelection(node.ParentsFiltered(priceASINSelector)), asin)
-		})
-	}
-	if price := firstAmount(priceNodes("#combinedBuyBox #KindleALCLegacy_feature_div .a-expander-prompt"), purchasePattern, true); price != nil {
+	if price := firstProductOfferAmount(doc.Find("#combinedBuyBox #KindleALCLegacy_feature_div .a-expander-prompt"), asin, purchasePattern, true); price != nil {
 		return price
 	}
-	if price := firstAmount(priceNodes("#combinedBuyBox .apex-pricetopay-accessibility-label"), yenPattern, true); price != nil {
+	if price := firstProductOfferAmount(doc.Find("#combinedBuyBox .apex-pricetopay-accessibility-label"), asin, yenPattern, true); price != nil {
 		return price
 	}
-	if price := firstAmount(priceNodes("#tmm-grid-swatch-KINDLE .slot-extraMessage"), purchasePattern, true); price != nil {
+	if price := firstProductOfferAmount(doc.Find("#tmm-grid-swatch-KINDLE .slot-extraMessage"), asin, purchasePattern, true); price != nil {
 		return price
 	}
-	return firstAmount(priceNodes("#tmm-grid-swatch-KINDLE .slot-price, #kindle-price"), exactYenPattern, true)
+	return firstProductOfferAmount(doc.Find("#tmm-grid-swatch-KINDLE .slot-price, #kindle-price"), asin, exactYenPattern, true)
+}
+
+func firstProductOfferAmount(nodes *goquery.Selection, asin string, pattern *regexp.Regexp, positiveOnly bool) *int {
+	var amount *int
+	nodes.EachWithBreak(func(_ int, node *goquery.Selection) bool {
+		if !matchesPriceASIN(node.AddSelection(node.ParentsFiltered(priceASINSelector)), asin) {
+			return true
+		}
+		if link, _ := node.Closest("a[href]").Attr("href"); foreignOfferLink(link, asin) {
+			return true
+		}
+		if swatch := node.Closest("#tmm-grid-swatch-KINDLE"); swatch.Length() > 0 {
+			owner := swatchASIN(swatch, asin)
+			if owner != "" && owner != asin {
+				return true
+			}
+			if owner == "" && swatchLinksOnlyToOtherEditions(swatch, asin) {
+				return true
+			}
+		}
+		foreign := func(_ int, child *goquery.Selection) bool {
+			link, _ := child.Attr("href")
+			return !matchesPriceASIN(child, asin) || foreignOfferLink(link, asin)
+		}
+		const offerOwners = priceASINSelector + ", a[href]"
+		if node.Find(offerOwners).FilterFunction(foreign).Length() > 0 {
+			node = node.Clone()
+			node.Find(offerOwners).FilterFunction(foreign).Remove()
+		}
+		amount = firstAmount(node, pattern, positiveOnly)
+		return amount == nil
+	})
+	return amount
+}
+
+func swatchLinksOnlyToOtherEditions(swatch *goquery.Selection, asin string) bool {
+	var own, foreign bool
+	swatch.Find("a[href]").EachWithBreak(func(_ int, link *goquery.Selection) bool {
+		href, _ := link.Attr("href")
+		id := asinFromLink(href)
+		own = own || id == asin
+		foreign = foreign || id != "" && id != asin
+		return !own
+	})
+	return foreign && !own
+}
+
+func foreignOfferLink(link, asin string) bool {
+	id := asinFromLink(link)
+	return id != "" && id != asin
 }
 
 func paperPurchasePrice(doc *goquery.Document, asin string) *int {

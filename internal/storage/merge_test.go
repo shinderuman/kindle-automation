@@ -189,16 +189,16 @@ func TestBookWriteHookCannotSkipOrHideFailedPut(t *testing.T) {
 			}
 			return nil
 		})
-		if inserted || err == nil || callPut && !errors.Is(err, ErrPreconditionFailed) {
-			t.Fatalf("callPut=%v inserted=%v error=%v", callPut, inserted, err)
+		if inserted || err == nil || callPut && !errors.Is(err, ErrPreconditionFailed) || !callPut && store.conflicts != 10 {
+			t.Fatalf("callPut=%v inserted=%v put attempts=%d error=%v", callPut, inserted, 10-store.conflicts, err)
 		}
 	}
 }
 
 func TestBookUpdateKeepsMalformedPricesAndDuplicateManualFields(t *testing.T) {
 	store := NewMemStore()
-	store.Seed("k", `[{"ASIN":"B0OTHER001","Title":"first","CurrentPrice":"759","MaxPrice":{"manual":true}},
-		{"ASIN":"B0OTHER001","Title":"second","Memo":"only in duplicate"},
+	store.Seed("k", `[{"ASIN":"B0OTHER001","Title":"first"},
+		{"ASIN":"B0OTHER001","Title":"first","Memo":"only in duplicate","CurrentPrice":"759","MaxPrice":{"manual":true}},
 		{"ASIN":"B0TARGET01","CurrentPrice":"600"}]`)
 	s := NewBookFileStore(store, "k")
 	if _, err := s.UpdateOneBook(t.Context(), "B0TARGET01", func(b book.KindleBook) book.KindleBook {
@@ -215,6 +215,29 @@ func TestBookUpdateKeepsMalformedPricesAndDuplicateManualFields(t *testing.T) {
 	updated, exists, err := s.Record(t.Context(), "B0TARGET01")
 	if err != nil || !exists || updated.Book.CurrentPrice.Yen() != 500 || updated.Extra["CurrentPrice"] != nil {
 		t.Fatalf("updated=%+v exists=%v error=%v", updated, exists, err)
+	}
+}
+
+func TestBookUpdatePreservesTypedConflictsInOtherRecords(t *testing.T) {
+	store := NewMemStore()
+	store.Seed("k", `[{"ASIN":"B0OTHER001","Title":"作品","CurrentPrice":600},
+		{"ASIN":"B0OTHER001","Title":"作品","CurrentPrice":700},{"ASIN":"B0TARGET01"}]`)
+	s := NewBookFileStore(store, "k")
+	if _, err := s.UpdateOneBook(t.Context(), "B0TARGET01", func(b book.KindleBook) book.KindleBook {
+		b.CurrentPrice = book.NewPrice(500)
+		return b
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.Records(t.Context())
+	var prices []float64
+	for _, row := range rows {
+		if row.Book.ASIN == "B0OTHER001" {
+			prices = append(prices, row.Book.CurrentPrice.Yen())
+		}
+	}
+	if err != nil || len(prices) != 2 || prices[0] != 600 || prices[1] != 700 {
+		t.Fatalf("prices=%v error=%v", prices, err)
 	}
 }
 
@@ -510,7 +533,7 @@ func countASIN(records []BookRecord, asin string) int {
 	return n
 }
 
-func TestUpsertBookRecord_DedupsExistingDuplicateASINs(t *testing.T) {
+func TestUpsertBookRecordKeepsConflictingDuplicateASINs(t *testing.T) {
 	store := NewMemStore()
 	store.Seed("k", `[
         {"ASIN":"B0DUP0000001","Title":"first","ReleaseDate":"2026-01-01T00:00:00Z","CurrentPrice":0,"MaxPrice":0,"URL":"","CreatedAt":"2026-01-01T00:00:00Z","Memo":"first"},
@@ -526,8 +549,8 @@ func TestUpsertBookRecord_DedupsExistingDuplicateASINs(t *testing.T) {
 	obj, _ := store.Get(context.Background(), "k")
 	records, _ := DecodeBooks(obj.Body)
 
-	if got := countASIN(records, "B0DUP0000001"); got != 1 {
-		t.Errorf("duplicate ASIN count = %d, want 1 (保存後に重複排除)", got)
+	if got := countASIN(records, "B0DUP0000001"); got != 2 {
+		t.Fatalf("duplicate ASIN count = %d, want 2", got)
 	}
 	if !bytes.Equal(dedupExtraOf(t, records, "B0DUP0000001", "Memo"), []byte(`"first"`)) {
 		t.Errorf("first occurrence Extra not kept: %s", obj.Body)
@@ -535,12 +558,12 @@ func TestUpsertBookRecord_DedupsExistingDuplicateASINs(t *testing.T) {
 	if findBookIndex(records, "B0KEEP000001") == -1 || findBookIndex(records, "B0NEW0000001") == -1 {
 		t.Errorf("other ASINs lost: %+v", asinOrder(records))
 	}
-	if len(records) != 3 {
-		t.Errorf("len = %d, want 3 (dup 1件 + keep + new): %s", len(records), obj.Body)
+	if len(records) != 4 || string(records[3].Extra["Memo"]) != `"second"` {
+		t.Errorf("conflicting manual value lost: %s", obj.Body)
 	}
 }
 
-func TestUpsertBookRecord_UpdatesFirstAndDropsDuplicateOnTargetUpsert(t *testing.T) {
+func TestUpsertBookRecordUpdatesFirstAndPreservesConflictingDuplicate(t *testing.T) {
 	store := NewMemStore()
 	original := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	store.Seed("k", `[
@@ -557,8 +580,8 @@ func TestUpsertBookRecord_UpdatesFirstAndDropsDuplicateOnTargetUpsert(t *testing
 	obj, _ := store.Get(context.Background(), "k")
 	records, _ := DecodeBooks(obj.Body)
 
-	if got := countASIN(records, "B0DUP0000001"); got != 1 {
-		t.Errorf("duplicate ASIN count = %d, want 1", got)
+	if got := countASIN(records, "B0DUP0000001"); got != 2 {
+		t.Fatalf("duplicate ASIN count = %d, want 2", got)
 	}
 	idx := findBookIndex(records, "B0DUP0000001")
 	if records[idx].Book.Title != "更新" {
@@ -569,6 +592,9 @@ func TestUpsertBookRecord_UpdatesFirstAndDropsDuplicateOnTargetUpsert(t *testing
 	}
 	if !bytes.Equal(records[idx].Extra["Memo"], []byte(`"first"`)) {
 		t.Errorf("first Extra not kept: %s", obj.Body)
+	}
+	if string(records[idx+1].Extra["Memo"]) != `"second"` {
+		t.Errorf("conflicting second Extra not kept: %s", obj.Body)
 	}
 }
 
@@ -589,7 +615,7 @@ func (s *dupConflictStore) Put(ctx context.Context, key string, body []byte, opt
 	return s.MemStore.Put(ctx, key, body, opts)
 }
 
-func TestMutateBooks_ConflictRetryDedupesLatestBody(t *testing.T) {
+func TestMutateBooksConflictRetryKeepsManualConflictsFromLatestBody(t *testing.T) {
 	store := &dupConflictStore{MemStore: NewMemStore()}
 	store.Seed("k", `[{"ASIN":"B0DUP0000001","Title":"first","ReleaseDate":"2026-01-01T00:00:00Z","CurrentPrice":0,"MaxPrice":0,"URL":"","CreatedAt":"2026-01-01T00:00:00Z","Memo":"first"}]`)
 
@@ -601,8 +627,8 @@ func TestMutateBooks_ConflictRetryDedupesLatestBody(t *testing.T) {
 	obj, _ := store.Get(context.Background(), "k")
 	records, _ := DecodeBooks(obj.Body)
 
-	if got := countASIN(records, "B0DUP0000001"); got != 1 {
-		t.Errorf("duplicate ASIN count = %d, want 1 (競合後の最新本文重複も排除)", got)
+	if got := countASIN(records, "B0DUP0000001"); got != 2 || string(records[len(records)-1].Extra["Memo"]) != `"second"` {
+		t.Errorf("manual conflict lost after retry: %s", obj.Body)
 	}
 	if !bytes.Equal(dedupExtraOf(t, records, "B0DUP0000001", "Memo"), []byte(`"first"`)) {
 		t.Errorf("first occurrence Extra not kept after retry: %s", obj.Body)

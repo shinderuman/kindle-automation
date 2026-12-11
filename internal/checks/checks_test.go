@@ -282,7 +282,7 @@ func TestPaperConversionReconcilesPartialS3WriteAndKeepsSource(t *testing.T) {
 	}
 	if content := mustObject(t, store, keys.Upcoming); !strings.Contains(content, kindle.ASIN) || strings.Contains(content, earlier.ASIN) ||
 		!strings.Contains(mustObject(t, store, keys.Notified), kindle.ASIN) ||
-		len(outputs.messages) != 1 || !slices.Contains(strings.Split(outputs.published["paper"], "\n"), "## 合計 1冊") {
+		len(outputs.messages) != 1 || !slices.Contains(strings.Split(outputs.published["paper"], "\n"), "## 合計 0冊") {
 		t.Errorf("retry outputs = %+v", outputs)
 	}
 }

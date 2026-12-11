@@ -162,39 +162,114 @@ func findBookIndex(records []BookRecord, asin string) int {
 }
 
 func dedupAndSortBookRecords(records []BookRecord) []BookRecord {
-	deduped := dedupBookRecords(records)
-	sorted := append([]BookRecord(nil), deduped...)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		if !sameBookDay(sorted[i].Book.ReleaseDate, sorted[j].Book.ReleaseDate) {
-			return sorted[i].Book.ReleaseDate.After(sorted[j].Book.ReleaseDate)
+	sorted := dedupBookRecords(records)
+	first := make(map[string]book.KindleBook, len(sorted))
+	for _, r := range sorted {
+		if _, exists := first[r.Book.ASIN]; r.Book.ASIN != "" && !exists {
+			first[r.Book.ASIN] = r.Book
 		}
-		return sorted[i].Book.Title < sorted[j].Book.Title
+	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		a, b := sorted[i].Book, sorted[j].Book
+		if a.ASIN != "" {
+			a = first[a.ASIN]
+		}
+		if b.ASIN != "" {
+			b = first[b.ASIN]
+		}
+		if !sameBookDay(a.ReleaseDate, b.ReleaseDate) {
+			return a.ReleaseDate.After(b.ReleaseDate)
+		}
+		return a.Title < b.Title
 	})
 	return sorted
 }
 
 func dedupBookRecords(records []BookRecord) []BookRecord {
-	seen := make(map[string]int)
-	known := knownBookKeys()
+	groups := make(map[string][]int)
 	out := make([]BookRecord, 0, len(records))
 	for _, r := range records {
 		if r.Book.ASIN == "" {
 			out = append(out, r)
 			continue
 		}
-		if idx, exists := seen[r.Book.ASIN]; exists {
-			for key, value := range r.Extra {
-				_, modeled := known[key]
-				if _, present := out[idx].Extra[key]; !present && !modeled {
-					out[idx].Extra = withExtra(out[idx].Extra, key, value)
-				}
+		group := groups[r.Book.ASIN]
+		merged := false
+		for _, idx := range group {
+			if mergeBookRecord(&out[idx], r) {
+				merged = true
+				break
 			}
+		}
+		if merged {
 			continue
 		}
-		seen[r.Book.ASIN] = len(out)
+		groups[r.Book.ASIN] = append(group, len(out))
 		out = append(out, r)
 	}
 	return out
+}
+
+func mergeBookRecord(first *BookRecord, next BookRecord) bool {
+	a, b := first.Book, next.Book
+	if a.Title != "" && b.Title != "" && a.Title != b.Title ||
+		a.URL != "" && b.URL != "" && a.URL != b.URL ||
+		!a.ReleaseDate.IsZero() && !b.ReleaseDate.IsZero() && !a.ReleaseDate.Equal(b.ReleaseDate) ||
+		!a.CreatedAt.IsZero() && !b.CreatedAt.IsZero() && !a.CreatedAt.Equal(b.CreatedAt) ||
+		a.CurrentPrice.Valid() && b.CurrentPrice.Valid() && !priceEqual(a.CurrentPrice, b.CurrentPrice) ||
+		a.MaxPrice.Valid() && b.MaxPrice.Valid() && !priceEqual(a.MaxPrice, b.MaxPrice) {
+		return false
+	}
+	for key, value := range next.Extra {
+		if original, exists := first.Extra[key]; exists && !sameJSONValue(original, value) || bookFieldHasValue(first.Book, key) {
+			return false
+		}
+	}
+	for key := range first.Extra {
+		if bookFieldHasValue(next.Book, key) {
+			return false
+		}
+	}
+	for key, value := range next.Extra {
+		if _, exists := first.Extra[key]; !exists {
+			first.Extra = withExtra(first.Extra, key, value)
+		}
+	}
+	if a.Title == "" {
+		a.Title = b.Title
+	}
+	if a.URL == "" {
+		a.URL = b.URL
+	}
+	if a.ReleaseDate.IsZero() {
+		a.ReleaseDate = b.ReleaseDate
+	}
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = b.CreatedAt
+	}
+	if !a.CurrentPrice.Valid() {
+		a.CurrentPrice = b.CurrentPrice
+	}
+	if !a.MaxPrice.Valid() {
+		a.MaxPrice = b.MaxPrice
+	}
+	first.Book = a
+	return true
+}
+
+func bookFieldHasValue(record book.KindleBook, key string) bool {
+	switch key {
+	case "CurrentPrice":
+		return record.CurrentPrice.Valid()
+	case "MaxPrice":
+		return record.MaxPrice.Valid()
+	case "ReleaseDate":
+		return !record.ReleaseDate.IsZero()
+	case "CreatedAt":
+		return !record.CreatedAt.IsZero()
+	default:
+		return false
+	}
 }
 
 func sameBookDay(a, b time.Time) bool {

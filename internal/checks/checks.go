@@ -157,6 +157,9 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 			return err
 		}
 		resumedPaper, failures = r.resumeCandidates(ctx, kind)
+		if err := errors.Join(failures...); amazon.AccessRestricted(err) {
+			return err
+		}
 	}
 	var list []string
 	var check func(context.Context, string) error
@@ -180,11 +183,11 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 		}
 		check = func(ctx context.Context, author string) error { return r.checkAuthor(ctx, author, list) }
 	case PaperToKindle:
-		targets, err := r.paper.Books(ctx)
+		targets, err := r.paperQueue(ctx)
 		if err != nil {
 			return errors.Join(append(failures, err)...)
 		}
-		for _, b := range book.DedupBooks(targets) {
+		for _, b := range targets {
 			list = append(list, b.ASIN)
 		}
 		check = r.checkPaperBook
@@ -226,6 +229,11 @@ func (r *Runner) RefreshGist(ctx context.Context, kind Kind) error {
 			return err
 		}
 		defer unlock()
+		if kind == PaperToKindle {
+			if err := r.journal.load(); err != nil {
+				return err
+			}
+		}
 	}
 	return r.refreshGist(ctx, kind)
 }
@@ -240,17 +248,18 @@ func (r *Runner) refreshGist(ctx context.Context, kind Kind) error {
 		id, filename = r.config.NewReleaseChecker.GistID, r.config.NewReleaseChecker.GistFilename
 		markdown = gist.AuthorsMarkdown(book.SortAuthors(book.DedupAuthors(authors)))
 	} else {
-		list := r.tracked
+		var books []book.KindleBook
+		var err error
 		switch kind {
 		case Sale:
 			id, filename = r.config.SaleChecker.GistID, r.config.SaleChecker.GistFilename
+			books, err = r.tracked.Books(ctx)
 		case PaperToKindle:
-			list = r.paper
 			id, filename = r.config.PaperToKindleChecker.GistID, r.config.PaperToKindleChecker.GistFilename
+			books, err = r.paperQueue(ctx)
 		default:
 			return fmt.Errorf("unknown Gist %q", kind)
 		}
-		books, err := list.Books(ctx)
 		if err != nil {
 			return err
 		}

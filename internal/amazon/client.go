@@ -55,7 +55,7 @@ var errAccessRestricted = errors.New("access restricted by Amazon")
 
 func (e responseError) Is(target error) bool {
 	return target == errAccessRestricted &&
-		(e.code == "access_denied" || e.code == "captcha" || e.code == "rate_limited" ||
+		(e.status == http.StatusTooManyRequests || e.code == "access_denied" || e.code == "captcha" ||
 			e.code == "browser_verification")
 }
 

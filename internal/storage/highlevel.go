@@ -58,14 +58,14 @@ func (s *BookFileStore) FillMissingPrice(ctx context.Context, checked BookRecord
 		updated.Book.MaxPrice = price
 	}
 	err := mutateBooks(ctx, s.store, s.key, defaultMergeRetries, func(records []BookRecord) ([]BookRecord, error) {
-		if err := checkBookRecords(records, checked); err != nil {
-			return nil, err
+		index := findBookIndex(records, checked.Book.ASIN)
+		if index == -1 {
+			return nil, ErrTargetRemoved
 		}
-		for i := range records {
-			if records[i].Book.ASIN == checked.Book.ASIN {
-				records[i].Book = updated.Book
-			}
+		if !records[index].Matches(checked) {
+			return nil, fmt.Errorf("book %s: %w", checked.Book.ASIN, ErrTargetChanged)
 		}
+		records[index].Book = updated.Book
 		return records, nil
 	})
 	return updated, err
@@ -173,6 +173,18 @@ func checkBookRecords(records []BookRecord, checked BookRecord) error {
 }
 
 func (s *BookFileStore) Books(ctx context.Context) ([]book.KindleBook, error) {
+	records, err := s.Records(ctx)
+	if err != nil {
+		return nil, err
+	}
+	books := make([]book.KindleBook, len(records))
+	for i, r := range records {
+		books[i] = r.Book
+	}
+	return books, nil
+}
+
+func (s *BookFileStore) Records(ctx context.Context) ([]BookRecord, error) {
 	obj, err := s.store.Get(ctx, s.key)
 	if err != nil {
 		return nil, fmt.Errorf("get %s: %w", s.key, err)
@@ -181,11 +193,7 @@ func (s *BookFileStore) Books(ctx context.Context) ([]book.KindleBook, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode %s: %w", s.key, err)
 	}
-	books := make([]book.KindleBook, len(records))
-	for i, r := range records {
-		books[i] = r.Book
-	}
-	return books, nil
+	return records, nil
 }
 
 func (s *BookFileStore) Book(ctx context.Context, asin string) (book.KindleBook, bool, error) {

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"testing"
 
@@ -18,6 +20,25 @@ import (
 type s3Doer func(*http.Request) (*http.Response, error)
 
 func (f s3Doer) Do(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestS3ClassifiesDialFailureOnlyBeforeFirstConnection(t *testing.T) {
+	for _, connected := range []bool{false, true} {
+		dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+		client := s3.NewFromConfig(aws.Config{
+			Region: "ap-northeast-1", Credentials: aws.AnonymousCredentials{},
+			HTTPClient: s3Doer(func(r *http.Request) (*http.Response, error) {
+				if connected {
+					httptrace.ContextClientTrace(r.Context()).GotConn(httptrace.GotConnInfo{})
+				}
+				return nil, dialErr
+			}),
+		}, func(o *s3.Options) { o.UsePathStyle = true })
+		err := NewS3Store(client, "test-bucket").Put(t.Context(), "upcoming", []byte("[]"), PutOptions{IfMatch: `"etag"`})
+		if !errors.Is(err, dialErr) || errors.Is(err, ErrWriteRejected) == connected {
+			t.Fatalf("connected=%v put error=%v", connected, err)
+		}
+	}
+}
 
 func TestS3UpdateUsesLatestETagAfterConflicts(t *testing.T) {
 	gets, puts := 0, 0

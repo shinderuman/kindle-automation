@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
+	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -23,11 +26,20 @@ type S3Store struct {
 type putTransport struct {
 	s3.HTTPClient
 	attempted bool
+	connected atomic.Bool
 }
 
 func (t *putTransport) Do(req *http.Request) (*http.Response, error) {
 	t.attempted = true
-	return t.HTTPClient.Do(req)
+	trace := &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { t.connected.Store(true) },
+	}
+	return t.HTTPClient.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+}
+
+func (t *putTransport) rejectedBeforeSend(err error) bool {
+	var dial *net.OpError
+	return !t.attempted || !t.connected.Load() && errors.As(err, &dial) && dial.Op == "dial"
 }
 
 func NewS3Store(client *s3.Client, bucket string) *S3Store {
@@ -80,7 +92,7 @@ func (s *S3Store) Put(ctx context.Context, key string, body []byte, opts PutOpti
 		transport.HTTPClient = options.HTTPClient
 		options.HTTPClient = transport
 	}); err != nil {
-		if !transport.attempted {
+		if transport.rejectedBeforeSend(err) {
 			return fmt.Errorf("s3 put %s: %w: %w", key, ErrWriteRejected, err)
 		}
 		var apiErr smithy.APIError

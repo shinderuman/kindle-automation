@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,15 +17,30 @@ import (
 )
 
 type CandidateJournal struct {
-	path    string
-	mu      sync.Mutex
-	state   candidateState
-	syncDir func(string) error
+	path        string
+	mu          sync.Mutex
+	state       candidateState
+	syncDir     func(string) error
+	rename      func(string, string) error
+	syncRequest func(*os.File) error
 }
 
+const (
+	requestArmed    = "request-armed\n"
+	requestCanceled = "request-canceled\n"
+)
+
 type candidateState struct {
-	Seen    map[string]bool
-	Pending map[string]candidateWork
+	Seen          map[string]bool
+	Pending       map[string]candidateWork
+	PaperMatches  map[string]paperMatch    `json:",omitempty"`
+	AuthorUpdates map[string]candidateWork `json:",omitempty"`
+}
+
+type paperMatch struct {
+	Source      storage.BookRecord
+	KindleASIN  string
+	ReleaseDate time.Time
 }
 
 type candidateWork struct {
@@ -33,6 +49,7 @@ type candidateWork struct {
 	Author              string
 	Coauthors           []string                `json:",omitempty"`
 	AuthorRelease       *candidateAuthorRelease `json:",omitempty"`
+	AuthorsApplied      bool                    `json:",omitempty"`
 	Paper               *storage.BookRecord     `json:",omitempty"`
 	Notify              bool
 	UpcomingSaved       bool
@@ -43,14 +60,15 @@ type candidateWork struct {
 }
 
 type candidateAuthorRelease struct {
-	Date        time.Time
-	Title       string
-	URL         string
-	FromProduct bool `json:",omitempty"`
+	Date         time.Time
+	Title        string
+	URL          string
+	FromProduct  bool     `json:",omitempty"`
+	Contributors []string `json:",omitempty"`
 }
 
 func NewCandidateJournal(path string) *CandidateJournal {
-	return &CandidateJournal{path: path, syncDir: syncJournalDirectory}
+	return &CandidateJournal{path: path, syncDir: syncJournalDirectory, rename: os.Rename, syncRequest: (*os.File).Sync}
 }
 
 func (j *CandidateJournal) lock(ctx context.Context) (func(), error) {
@@ -104,11 +122,10 @@ func (j *CandidateJournal) load() error {
 	if j.path == "" {
 		return nil
 	}
-	var state candidateState
-	data, err := os.ReadFile(j.path)
-	if err == nil {
-		err = json.Unmarshal(data, &state)
+	if err := j.recoverBeforeRequest(); err != nil {
+		return err
 	}
+	state, err := readCandidateState(j.path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read candidate journal: %w", err)
 	}
@@ -117,14 +134,26 @@ func (j *CandidateJournal) load() error {
 }
 
 func (j *CandidateJournal) update(change func(*candidateState)) error {
+	if j.path != "" {
+		if err := j.recoverBeforeRequest(); err != nil {
+			return err
+		}
+	}
+	return j.updateState(change)
+}
+
+func (j *CandidateJournal) updateState(change func(*candidateState)) error {
 	state := candidateState{
-		Seen: make(map[string]bool), Pending: make(map[string]candidateWork),
+		Seen: make(map[string]bool), Pending: make(map[string]candidateWork), PaperMatches: make(map[string]paperMatch),
+		AuthorUpdates: make(map[string]candidateWork),
 	}
 	maps.Copy(state.Seen, j.state.Seen)
 	maps.Copy(state.Pending, j.state.Pending)
+	maps.Copy(state.PaperMatches, j.state.PaperMatches)
+	maps.Copy(state.AuthorUpdates, j.state.AuthorUpdates)
 	change(&state)
 	if j.path != "" {
-		replaced, err := j.write(state)
+		replaced, err := j.write(j.path, state)
 		if replaced {
 			j.state = state
 		}
@@ -136,13 +165,13 @@ func (j *CandidateJournal) update(change func(*candidateState)) error {
 	return nil
 }
 
-func (j *CandidateJournal) write(state candidateState) (bool, error) {
+func (j *CandidateJournal) write(path string, state candidateState) (bool, error) {
 	staged, err := j.stage(state)
 	if err != nil {
 		return false, err
 	}
 	defer os.Remove(staged)
-	if err := os.Rename(staged, j.path); err != nil {
+	if err := j.rename(staged, path); err != nil {
 		return false, err
 	}
 	return true, j.syncDir(filepath.Dir(j.path))
@@ -163,28 +192,83 @@ func (j *CandidateJournal) stage(state candidateState) (string, error) {
 	return file.Name(), nil
 }
 
-func (j *CandidateJournal) markNotificationStarted(pending candidateWork) error {
-	asin := pending.Kindle.Book.ASIN
-	pending.NotificationStarted = true
-	mark := func(state *candidateState) { state.Pending[asin] = pending }
-	if j.path == "" {
-		return j.update(mark)
-	}
-	previous := j.state
-	rollback, err := j.stage(previous)
+func readCandidateState(path string) (candidateState, error) {
+	var state candidateState
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("prepare notification journal rollback: %w", err)
+		return state, err
 	}
-	defer os.Remove(rollback)
-	if err := j.update(mark); err != nil {
-		if !j.state.Pending[asin].NotificationStarted {
-			return err
-		}
-		if restoreErr := os.Rename(rollback, j.path); restoreErr != nil {
-			return errors.Join(err, fmt.Errorf("restore notification journal: %w", restoreErr))
+	err = json.Unmarshal(data, &state)
+	return state, err
+}
+
+func (j *CandidateJournal) updateBeforeRequest(change func(*candidateState)) error {
+	if j.path == "" {
+		return j.updateState(change)
+	}
+	if err := j.recoverBeforeRequest(); err != nil {
+		return err
+	}
+	if _, err := j.write(j.path+".before-request", j.state); err != nil {
+		return fmt.Errorf("prepare journal recovery before request: %w", err)
+	}
+	if err := j.updateState(change); err != nil {
+		return errors.Join(err, j.recoverBeforeRequest())
+	}
+	if err := j.armBeforeRequest(); err != nil {
+		return errors.Join(err, j.recoverBeforeRequest())
+	}
+	return nil
+}
+
+func (j *CandidateJournal) armBeforeRequest() error {
+	if err := j.appendRequestMarker(requestArmed); err != nil {
+		return fmt.Errorf("arm journal request: %w", errors.Join(err, j.appendRequestMarker(requestCanceled)))
+	}
+	return nil
+}
+
+func (j *CandidateJournal) appendRequestMarker(marker string) error {
+	file, err := os.OpenFile(j.path+".before-request", os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return fmt.Errorf("open journal request marker: %w", err)
+	}
+	defer file.Close()
+	if _, err := file.WriteString(marker); err != nil {
+		return err
+	}
+	return j.syncRequest(file)
+}
+
+func (j *CandidateJournal) recoverBeforeRequest() error {
+	path := j.path + ".before-request"
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read journal recovery: %w", err)
+	}
+	encoded, marker, _ := bytes.Cut(data, []byte("\n"))
+	armed := string(marker) == requestArmed
+	if !armed {
+		var previous candidateState
+		if err := json.Unmarshal(encoded, &previous); err != nil {
+			return fmt.Errorf("decode journal recovery: %w", err)
 		}
 		j.state = previous
-		return errors.Join(err, j.syncDir(filepath.Dir(j.path)))
+		if _, err := j.write(j.path, previous); err != nil {
+			return fmt.Errorf("restore journal before request: %w", err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("remove journal recovery: %w", err)
+	}
+	if armed {
+		return nil
+	}
+	if err := j.syncDir(filepath.Dir(j.path)); err != nil {
+		return fmt.Errorf("sync journal recovery removal: %w", err)
 	}
 	return nil
 }

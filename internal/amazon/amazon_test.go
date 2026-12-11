@@ -56,14 +56,46 @@ func TestProductUsesPaidKindlePriceAfterZeroInBuyBox(t *testing.T) {
 <span class="apex-pricetopay-accessibility-label" data-asin="B08VW446VD">￥0</span>
 <div data-csa-c-asin="B0GT2KKGD7"><span class="apex-pricetopay-accessibility-label">￥814</span></div>
 </div>
+<div id="Ebooks-desktop-KINDLE_ALC-prices">
+<div data-asin="B0GT2KKGD7"><span id="aip-buybox-display-text">500pt</span></div>
+<span id="Ebooks-desktop-KINDLE_ALC-prices-loyaltyPoints" data-asin="B08VW446VD">27pt</span>
+</div>
 <div id="tmm-grid-swatch-KINDLE"><span class="slot-extraMessage">￥792で購入</span></div>`
 	product, err := serve(200, "", page).Product(t.Context(), "B08VW446VD")
-	if err != nil || product.PriceYen == nil || *product.PriceYen != 792 {
+	if err != nil || product.PriceYen == nil || *product.PriceYen != 792 || product.Points == nil || *product.Points != 27 {
 		t.Fatalf("product=%+v error=%v", product, err)
 	}
 	product, err = serve(200, "", strings.ReplaceAll(page, "￥792で購入", "")).Product(t.Context(), "B08VW446VD")
 	if err != nil || product.PriceYen != nil {
 		t.Fatalf("zero-only product=%+v error=%v", product, err)
+	}
+}
+
+func TestKindleOfferKeepsOwnPriceAndRejectsLinkedForeignPoints(t *testing.T) {
+	const page = `<link rel="canonical" href="/dp/B08VW446VD">
+<h1 id="productTitle">作品</h1><div id="bylineInfo">形式: Kindle版</div>
+<div id="combinedBuyBox"><div id="KindleALCLegacy_feature_div">
+<span class="a-expander-prompt" data-asin="B08VW446VD">￥792で購入<span data-asin="B0GT2KKGD7">￥814</span></span>
+</div></div>
+<div id="tmm-grid-swatch-KINDLE">
+<a class="a-button-text" href="/dp/B0GT2KKGD7">別の版</a><span class="slot-buyingPoints">500pt</span>
+</div>`
+	product, err := serve(200, "", page).Product(t.Context(), "B08VW446VD")
+	if err != nil || product.PriceYen == nil || *product.PriceYen != 792 || product.Points != nil {
+		t.Fatalf("product=%+v error=%v", product, err)
+	}
+}
+
+func TestKindleSwatchUsesOwnOfferAlongsideAuxiliaryEditionLink(t *testing.T) {
+	const page = `<link rel="canonical" href="/dp/B08VW446VD">
+<h1 id="productTitle">作品</h1><div id="bylineInfo">形式: Kindle版</div>
+<div id="tmm-grid-swatch-KINDLE" data-asin="B08VW446VD">
+<a href="/dp/B0GT2KKGD7">関連する紙版</a>
+<a class="a-button-text" href="/dp/B08VW446VD"><span class="slot-price">￥792</span>
+<span class="slot-buyingPoints">27pt</span></a></div>`
+	product, err := serve(200, "", page).Product(t.Context(), "B08VW446VD")
+	if err != nil || product.PriceYen == nil || *product.PriceYen != 792 || product.Points == nil || *product.Points != 27 {
+		t.Fatalf("product=%+v error=%v", product, err)
 	}
 }
 
@@ -415,6 +447,28 @@ func TestProductDoesNotRetryBeforeLongRetryAfter(t *testing.T) {
 		if requests != 1 || !errors.As(err, &response) || response.status != http.StatusTooManyRequests {
 			t.Fatalf("Retry-After=%s requests=%d error=%v", header, requests, err)
 		}
+	}
+}
+
+func TestTruncatedRateLimitResponseStillStopsFurtherRequests(t *testing.T) {
+	client := serve(http.StatusTooManyRequests, "", "")
+	transport := client.http.Transport
+	requests := 0
+	client.http.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+		requests++
+		response, err := transport.RoundTrip(req)
+		response.Body.Close()
+		response.Body = io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))
+		response.Header.Set("Retry-After", "60")
+		return response, err
+	})
+	client.wait = func(context.Context, time.Duration) error {
+		t.Fatal("unexpected retry wait")
+		return nil
+	}
+	_, err := client.Product(t.Context(), "B08VW446VD")
+	if requests != 1 || !AccessRestricted(err) || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("requests=%d error=%v", requests, err)
 	}
 }
 
