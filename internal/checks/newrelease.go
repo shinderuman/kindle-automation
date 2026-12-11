@@ -109,11 +109,16 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 		return fetchedProduct, nil
 	}
 	price := book.UnknownPrice()
+	priceTooLow := false
 	if candidate.PriceYen != nil {
-		if *candidate.PriceYen <= r.config.NewReleaseChecker.MinPrice {
+		priceTooLow = *candidate.PriceYen <= r.config.NewReleaseChecker.MinPrice
+		if priceTooLow && !(fetchedProduct && candidate.Format == "kindle" && existing.canRefreshUpcoming()) {
 			return false, nil
 		}
 		price = book.NewPrice(float64(*candidate.PriceYen))
+	}
+	if verified != nil && existing.canRefreshUpcoming() && r.belowNewReleaseMinimum(*verified) {
+		return false, nil
 	}
 	if candidate.Format == "kindle" && !price.Valid() {
 		return false, fmt.Errorf("purchase price unavailable for Kindle edition")
@@ -136,7 +141,7 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 	if verified != nil {
 		pending.AuthorRelease = verified
 	} else if fetchedProduct {
-		pending.AuthorRelease = productAuthorRelease(record, candidate.Authors)
+		pending.AuthorRelease = productAuthorRelease(record, candidate.Authors, candidate.PriceYen)
 	}
 	for _, other := range trackedAuthors {
 		if other != author && authorMatches(other, candidate.Authors) {
@@ -144,7 +149,7 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 		}
 	}
 	if _, exists := r.journal.state.Pending[record.ASIN]; exists {
-		return true, r.startCandidate(ctx, pending)
+		return !priceTooLow, r.startCandidate(ctx, pending, excludedProducts, fetchedProduct)
 	}
 	wasNotified, err := r.notified.ApplyRetentionAndExists(ctx, record.ASIN, now)
 	if err != nil {
@@ -164,7 +169,7 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 		return false, err
 	}
 	pending.UpcomingSaved, pending.Notify = exists, !exists
-	return true, r.startCandidate(ctx, pending)
+	return true, r.startCandidate(ctx, pending, excludedProducts, fetchedProduct)
 }
 
 func releaseDayJST(date time.Time) time.Time {

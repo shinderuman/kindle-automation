@@ -3,12 +3,14 @@ package checks
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -21,13 +23,17 @@ type CandidateJournal struct {
 	mu              sync.Mutex
 	state           candidateState
 	previousRequest candidateState
-	requestNotSent  bool
+	activeRequestID string
+	unsentRequestID string
 	syncDir         func(string) error
 	rename          func(string, string) error
 	syncRequest     func(*os.File) error
+	cancelMarker    func(string, int64) error
 }
 
 const requestArmed = "request-armed\n"
+const requestAborted = "request-abort\n"
+const requestIDPrefix = "request-id "
 
 type candidateState struct {
 	Seen          map[string]bool
@@ -47,11 +53,12 @@ type candidateWork struct {
 	Kind                Kind
 	Kindle              storage.BookRecord
 	Author              string
-	Coauthors           []string                `json:",omitempty"`
-	AuthorRelease       *candidateAuthorRelease `json:",omitempty"`
-	AuthorsApplied      bool                    `json:",omitempty"`
-	Paper               *storage.BookRecord     `json:",omitempty"`
-	PaperOtherSources   []storage.BookRecord    `json:",omitempty"`
+	Coauthors           []string                                `json:",omitempty"`
+	AuthorRelease       *candidateAuthorRelease                 `json:",omitempty"`
+	AuthorReleaseWrites map[string][]storage.AuthorReleaseWrite `json:",omitempty"`
+	AuthorsApplied      bool                                    `json:",omitempty"`
+	Paper               *storage.BookRecord                     `json:",omitempty"`
+	PaperOtherSources   []storage.BookRecord                    `json:",omitempty"`
 	Notify              bool
 	UpcomingSaved       bool
 	UpcomingRevision    string `json:",omitempty"`
@@ -61,15 +68,18 @@ type candidateWork struct {
 }
 
 type candidateAuthorRelease struct {
-	Date         time.Time
-	Title        string
-	URL          string
-	FromProduct  bool     `json:",omitempty"`
-	Contributors []string `json:",omitempty"`
+	Date             time.Time
+	Title            string
+	URL              string
+	FromProduct      bool     `json:",omitempty"`
+	Contributors     []string `json:",omitempty"`
+	PurchasePriceYen *int     `json:",omitempty"`
 }
 
 func NewCandidateJournal(path string) *CandidateJournal {
-	return &CandidateJournal{path: path, syncDir: syncJournalDirectory, rename: os.Rename, syncRequest: (*os.File).Sync}
+	journal := &CandidateJournal{path: path, syncDir: syncJournalDirectory, rename: os.Rename, syncRequest: (*os.File).Sync}
+	journal.cancelMarker = journal.cancelRequestMarker
+	return journal
 }
 
 func (j *CandidateJournal) lock(ctx context.Context) (func(), error) {
@@ -240,7 +250,7 @@ func (j *CandidateJournal) abortBeforeRequest() error {
 		j.previousRequest = candidateState{}
 		return nil
 	}
-	j.requestNotSent = true
+	j.unsentRequestID = j.activeRequestID
 	return j.recoverBeforeRequest()
 }
 
@@ -250,12 +260,14 @@ func (j *CandidateJournal) armBeforeRequest(previous candidateState) error {
 		return fmt.Errorf("stage journal request marker: %w", err)
 	}
 	defer os.Remove(staged)
-	if err := j.appendRequestMarker(staged, requestArmed); err != nil {
+	requestID := rand.Text()
+	if err := j.appendRequestMarker(staged, requestIDPrefix+requestID+"\n"+requestArmed); err != nil {
 		return fmt.Errorf("arm journal request: %w", err)
 	}
 	if err := j.rename(staged, j.path+".before-request"); err != nil {
 		return fmt.Errorf("publish journal request marker: %w", err)
 	}
+	j.activeRequestID = requestID
 	return j.syncDir(filepath.Dir(j.path))
 }
 
@@ -271,6 +283,18 @@ func (j *CandidateJournal) appendRequestMarker(path, marker string) error {
 	return j.syncRequest(file)
 }
 
+func (j *CandidateJournal) cancelRequestMarker(path string, offset int64) error {
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if _, err := file.WriteAt([]byte(requestAborted), offset); err != nil {
+		return err
+	}
+	return j.syncRequest(file)
+}
+
 func (j *CandidateJournal) recoverBeforeRequest() error {
 	path := j.path + ".before-request"
 	unsentPath := j.path + ".request-unsent"
@@ -281,22 +305,24 @@ func (j *CandidateJournal) recoverBeforeRequest() error {
 		data, err = os.ReadFile(path)
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		j.requestNotSent = false
+		j.activeRequestID, j.unsentRequestID = "", ""
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("read journal recovery: %w", err)
 	}
 	encoded, marker, _ := bytes.Cut(data, []byte("\n"))
-	armed := path != unsentPath && string(marker) == requestArmed
+	idLine, status, _ := strings.Cut(string(marker), "\n")
+	requestID, hasID := strings.CutPrefix(idLine, requestIDPrefix)
+	armed := path != unsentPath && (string(marker) == requestArmed || hasID && status == requestArmed)
 	var preserveErr error
-	if armed && j.requestNotSent {
+	if armed && hasID && j.unsentRequestID != "" && requestID == j.unsentRequestID {
 		armed = false
 		if err := j.rename(path, unsentPath); err == nil {
 			path = unsentPath
 			preserveErr = j.syncDir(filepath.Dir(j.path))
 		} else {
-			preserveErr = errors.Join(err, j.appendRequestMarker(path, "request-canceled\n"))
+			preserveErr = errors.Join(err, j.cancelMarker(path, int64(len(data)-len(requestArmed))))
 		}
 	}
 	if !armed {
@@ -312,7 +338,7 @@ func (j *CandidateJournal) recoverBeforeRequest() error {
 	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("remove journal recovery: %w", err)
 	}
-	j.requestNotSent = false
+	j.activeRequestID, j.unsentRequestID = "", ""
 	if armed {
 		return nil
 	}

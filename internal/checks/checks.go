@@ -139,6 +139,7 @@ func Enabled(settings config.CheckerConfigs, kind Kind) bool {
 func (r *Runner) Run(ctx context.Context, kind Kind) error {
 	var failures []error
 	var resumedPaper map[string]bool
+	excludedProducts := make(map[string]bool)
 	if r.journal != nil {
 		unlock, err := r.journal.lock(ctx)
 		if err != nil {
@@ -156,7 +157,7 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 		if err := r.rememberNotified(ctx); err != nil {
 			return err
 		}
-		resumedPaper, failures = r.resumeCandidates(ctx, kind)
+		resumedPaper, failures = r.resumeCandidates(ctx, kind, excludedProducts)
 		if err := errors.Join(failures...); amazon.AccessRestricted(err) {
 			return err
 		}
@@ -181,7 +182,6 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 		for _, author := range book.DedupAuthors(authors) {
 			list = append(list, author.Name)
 		}
-		excludedProducts := make(map[string]bool)
 		check = func(ctx context.Context, author string) error {
 			return r.checkAuthor(ctx, author, list, excludedProducts)
 		}

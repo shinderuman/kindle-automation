@@ -34,7 +34,7 @@ func (r *Runner) rememberNotified(ctx context.Context) error {
 	})
 }
 
-func (r *Runner) resumeCandidates(ctx context.Context, kind Kind) (map[string]bool, []error) {
+func (r *Runner) resumeCandidates(ctx context.Context, kind Kind, excludedProducts map[string]bool) (map[string]bool, []error) {
 	resumedPaper := make(map[string]bool)
 	var failures []error
 	if kind == NewRelease {
@@ -62,11 +62,13 @@ func (r *Runner) resumeCandidates(ctx context.Context, kind Kind) (map[string]bo
 			if pending.Paper != nil {
 				resumedPaper[pending.Paper.Book.ASIN] = true
 			}
-			if err := r.completeCandidate(ctx, pending, true); err != nil {
+			if err := r.completeCandidate(ctx, pending, true, excludedProducts); err != nil {
 				failures = append(failures, fmt.Errorf("resume %s: %w", asin, err))
 				if amazon.AccessRestricted(err) {
 					break
 				}
+			} else if _, remains := r.journal.state.Pending[asin]; !remains && kind == NewRelease && r.journal.state.Seen[asin] {
+				excludedProducts[asin] = true
 			}
 		} else if kind == NewRelease && pending.Kind == PaperToKindle && !pending.AuthorsApplied && len(pending.authors()) > 0 {
 			if err := r.updatePaperAuthors(ctx, pending, false); err != nil {
@@ -80,7 +82,7 @@ func (r *Runner) resumeCandidates(ctx context.Context, kind Kind) (map[string]bo
 	return resumedPaper, failures
 }
 
-func (r *Runner) startCandidate(ctx context.Context, pending candidateWork) error {
+func (r *Runner) startCandidate(ctx context.Context, pending candidateWork, excludedProducts map[string]bool, fetchedProduct bool) error {
 	asin := pending.Kindle.Book.ASIN
 	if current, exists := r.journal.state.Pending[asin]; exists {
 		if pending.Author == "" {
@@ -113,12 +115,20 @@ func (r *Runner) startCandidate(ctx context.Context, pending candidateWork) erro
 		if current.Kind == PaperToKindle && !current.AuthorsApplied && len(current.authors()) > 0 {
 			return r.updatePaperAuthors(ctx, current, false)
 		}
+		if fetchedProduct && refreshed && release.PurchasePriceYen != nil && !r.belowNewReleaseMinimum(release) {
+			if err := r.completeCandidate(ctx, current, false, excludedProducts); err != nil {
+				return err
+			}
+			if r.journal.state.Seen[asin] {
+				excludedProducts[asin] = true
+			}
+		}
 		return nil
 	}
 	if err := r.savePending(pending); err != nil {
 		return err
 	}
-	return r.completeCandidate(ctx, pending, false)
+	return r.completeCandidate(ctx, pending, false, excludedProducts)
 }
 
 func (r *Runner) savePending(pending candidateWork) error {
@@ -129,10 +139,40 @@ func (pending candidateWork) save(state *candidateState) {
 	state.Pending[pending.Kindle.Book.ASIN] = pending
 }
 
-func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, resume bool) error {
+func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, resume bool, excludedProducts map[string]bool) error {
 	asin := pending.Kindle.Book.ASIN
+	if pending.NotificationStarted {
+		r.logger.WarnContext(ctx, "candidate_notification_outcome_unknown", "asin", asin)
+		return r.finishCandidate(asin, true)
+	}
 	var trackedAuthor bool
 	if pending.Kind == NewRelease {
+		previous := pending.AuthorRelease
+		if err := r.verifyCandidateRelease(ctx, &pending, resume); err != nil {
+			return err
+		}
+		release := pending.authorRelease()
+		if pending.canRefreshUpcoming() && release.FromProduct {
+			if r.excludesTitle(release.Title) {
+				excludedProducts[asin] = true
+				return r.finishStaleCandidate(ctx, pending)
+			}
+			if !releaseDayJST(release.Date).After(r.now()) {
+				excludedProducts[asin] = true
+			}
+			refreshed := pending.refreshUpcoming(release)
+			if previous != pending.AuthorRelease || refreshed {
+				if err := r.savePending(pending); err != nil {
+					return err
+				}
+			}
+			if r.belowNewReleaseMinimum(release) {
+				if excludedProducts[asin] {
+					return r.finishStaleCandidate(ctx, pending)
+				}
+				return nil
+			}
+		}
 		var err error
 		trackedAuthor, err = r.applyCandidateAuthors(ctx, &pending)
 		if err != nil {
@@ -140,10 +180,6 @@ func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, r
 		}
 	}
 	bookRecord := pending.Kindle.Book
-	if pending.NotificationStarted {
-		r.logger.WarnContext(ctx, "candidate_notification_outcome_unknown", "asin", asin)
-		return r.finishCandidate(asin, true)
-	}
 	checked := pending.Paper
 	if checked != nil {
 		latest, exists, err := r.paper.Record(ctx, checked.Book.ASIN)
@@ -216,16 +252,18 @@ func (pending candidateWork) authorRelease() candidateAuthorRelease {
 	return candidateAuthorRelease{Date: b.ReleaseDate, Title: b.Title, URL: book.CleanURL(b.URL)}
 }
 
-func productAuthorRelease(record book.KindleBook, contributors []string) *candidateAuthorRelease {
+func productAuthorRelease(record book.KindleBook, contributors []string, purchasePrice *int) *candidateAuthorRelease {
 	return &candidateAuthorRelease{
 		Date: record.ReleaseDate, Title: record.Title, URL: book.CleanURL(record.URL),
-		FromProduct: true, Contributors: slices.Clone(contributors),
+		FromProduct: true, Contributors: slices.Clone(contributors), PurchasePriceYen: purchasePrice,
 	}
 }
 
 func (release candidateAuthorRelease) matches(other candidateAuthorRelease) bool {
+	samePrice := release.PurchasePriceYen == nil && other.PurchasePriceYen == nil ||
+		release.PurchasePriceYen != nil && other.PurchasePriceYen != nil && *release.PurchasePriceYen == *other.PurchasePriceYen
 	return release.Date.Equal(other.Date) && release.Title == other.Title && release.URL == other.URL &&
-		release.FromProduct == other.FromProduct && slices.Equal(release.Contributors, other.Contributors)
+		release.FromProduct == other.FromProduct && slices.Equal(release.Contributors, other.Contributors) && samePrice
 }
 
 func (pending candidateWork) needsAuthorProduct() bool {
@@ -245,7 +283,40 @@ func (pending *candidateWork) refreshUpcoming(release candidateAuthorRelease) bo
 	record := &pending.Kindle.Book
 	changed := record.Title != release.Title || !record.ReleaseDate.Equal(release.Date)
 	record.Title, record.ReleaseDate = release.Title, release.Date
+	if release.PurchasePriceYen != nil {
+		price := book.NewPrice(float64(*release.PurchasePriceYen))
+		changed = changed || record.CurrentPrice != price || record.MaxPrice != price
+		record.CurrentPrice, record.MaxPrice = price, price
+	}
 	return changed
+}
+
+func (r *Runner) belowNewReleaseMinimum(release candidateAuthorRelease) bool {
+	return release.PurchasePriceYen != nil && *release.PurchasePriceYen <= r.config.NewReleaseChecker.MinPrice
+}
+
+func (r *Runner) verifyCandidateRelease(ctx context.Context, pending *candidateWork, resume bool) error {
+	refresh := resume && pending.canRefreshUpcoming()
+	if (!pending.needsAuthorProduct() && !refresh) || len(pending.authors()) == 0 {
+		return nil
+	}
+	asin := pending.Kindle.Book.ASIN
+	product, err := r.catalog.Product(ctx, asin)
+	if err != nil {
+		return err
+	}
+	date, err := time.Parse(time.DateOnly, product.ReleaseDate)
+	if err != nil || product.Format != "kindle" || product.Title == "" || len(product.Authors) == 0 {
+		return fmt.Errorf("cannot verify Kindle authors and release for %s", asin)
+	}
+	if pending.canRefreshUpcoming() && product.PriceYen == nil && !r.excludesTitle(product.Title) &&
+		releaseDayJST(date).After(r.now()) {
+		return fmt.Errorf("purchase price unavailable for Kindle edition %s", asin)
+	}
+	record := pending.Kindle.Book
+	record.Title, record.ReleaseDate = product.Title, date
+	pending.AuthorRelease = productAuthorRelease(record, product.Authors, product.PriceYen)
+	return nil
 }
 
 func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWork) (bool, error) {
@@ -253,19 +324,8 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 	if len(authors) == 0 {
 		return false, nil
 	}
-	if pending.needsAuthorProduct() {
-		asin := pending.Kindle.Book.ASIN
-		product, err := r.catalog.Product(ctx, asin)
-		if err != nil {
-			return false, err
-		}
-		date, err := time.Parse(time.DateOnly, product.ReleaseDate)
-		if err != nil || product.Format != "kindle" || product.Title == "" || len(product.Authors) == 0 {
-			return false, fmt.Errorf("cannot verify Kindle authors and release for %s", asin)
-		}
-		record := pending.Kindle.Book
-		record.Title, record.ReleaseDate = product.Title, date
-		pending.AuthorRelease = productAuthorRelease(record, product.Authors)
+	if err := r.verifyCandidateRelease(ctx, pending, false); err != nil {
+		return false, err
 	}
 	release := pending.authorRelease()
 	if release.FromProduct {
@@ -285,10 +345,31 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 			return slices.Contains(authors, author.Name)
 		}), nil
 	}
-	pending.refreshUpcoming(release)
+	_, persisted := r.journal.state.Pending[pending.Kindle.Book.ASIN]
+	trackWrites := persisted && pending.canRefreshUpcoming()
+	latest := storage.AuthorRelease{Date: release.Date, Title: release.Title, URL: release.URL}
 	var tracked bool
 	for _, author := range authors {
-		_, exists, err := r.authors.ApplyLatestRelease(ctx, author, release.Date, release.Title, release.URL)
+		var recordWrites func([]storage.AuthorReleaseWrite) error
+		if trackWrites {
+			recordWrites = func(writes []storage.AuthorReleaseWrite) error {
+				history := slices.Clone(pending.AuthorReleaseWrites[author])
+				for _, write := range writes {
+					if !slices.Contains(history, write) {
+						history = append(history, write)
+					}
+				}
+				if len(history) == len(pending.AuthorReleaseWrites[author]) {
+					return nil
+				}
+				byAuthor := make(map[string][]storage.AuthorReleaseWrite, len(pending.AuthorReleaseWrites)+1)
+				maps.Copy(byAuthor, pending.AuthorReleaseWrites)
+				byAuthor[author] = history
+				pending.AuthorReleaseWrites = byAuthor
+				return r.savePending(*pending)
+			}
+		}
+		_, exists, err := r.authors.ApplyLatestReleaseWithHistory(ctx, author, latest, pending.AuthorReleaseWrites[author], recordWrites)
 		if err != nil {
 			return false, err
 		}

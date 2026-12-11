@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -257,6 +258,15 @@ type AuthorFileStore struct {
 	key   string
 }
 
+type AuthorRelease struct {
+	Date       time.Time
+	Title, URL string
+}
+
+type AuthorReleaseWrite struct {
+	Before, After string
+}
+
 func NewAuthorFileStore(store ObjectStore, key string) *AuthorFileStore {
 	return &AuthorFileStore{store: store, key: key}
 }
@@ -283,26 +293,72 @@ func (s *AuthorFileStore) UpdateLatestRelease(ctx context.Context, authorName st
 }
 
 func (s *AuthorFileStore) ApplyLatestRelease(ctx context.Context, authorName string, releaseDate time.Time, title, url string) (bool, bool, error) {
+	return s.ApplyLatestReleaseWithHistory(ctx, authorName, AuthorRelease{Date: releaseDate, Title: title, URL: url}, nil, nil)
+}
+
+func (s *AuthorFileStore) ApplyLatestReleaseWithHistory(ctx context.Context, authorName string, release AuthorRelease,
+	history []AuthorReleaseWrite, recordWrites func([]AuthorReleaseWrite) error) (bool, bool, error) {
 	var changed bool
 	var exists bool
+	var writes []AuthorReleaseWrite
 	err := mutateAuthors(ctx, s.store, s.key, defaultMergeRetries, func(records []AuthorRecord) ([]AuthorRecord, error) {
 		changed, exists = false, false
+		writes = nil
 		for i, r := range records {
 			if r.Author.Name != authorName {
 				continue
 			}
 			exists = true
-			if releaseDate.After(r.Author.LatestReleaseDate) {
-				records[i].Author.LatestReleaseDate = releaseDate
-				records[i].Author.LatestReleaseTitle = title
-				records[i].Author.LatestReleaseURL = url
-				delete(records[i].Extra, "LatestReleaseDate")
+			update := release.Date.After(r.Author.LatestReleaseDate)
+			var before string
+			if recordWrites != nil {
+				var err error
+				before, err = authorRecordDigest(r)
+				if err != nil {
+					return nil, err
+				}
+				if len(history) > 0 {
+					previouslyWritten := slices.ContainsFunc(history, func(write AuthorReleaseWrite) bool { return write.After == before })
+					unchanged := slices.ContainsFunc(history, func(write AuthorReleaseWrite) bool { return write.Before == before })
+					differs := !release.Date.Equal(r.Author.LatestReleaseDate) || release.Title != r.Author.LatestReleaseTitle ||
+						release.URL != r.Author.LatestReleaseURL
+					update = (previouslyWritten && differs) || (unchanged && update)
+				}
+			}
+			if update {
+				records[i].Author.LatestReleaseDate = release.Date
+				records[i].Author.LatestReleaseTitle = release.Title
+				records[i].Author.LatestReleaseURL = release.URL
+				if records[i].Extra["LatestReleaseDate"] != nil {
+					records[i].Extra = maps.Clone(records[i].Extra)
+					delete(records[i].Extra, "LatestReleaseDate")
+				}
+				if recordWrites != nil {
+					after, err := authorRecordDigest(records[i])
+					if err != nil {
+						return nil, err
+					}
+					writes = append(writes, AuthorReleaseWrite{Before: before, After: after})
+				}
 				changed = true
 			}
 		}
 		return sortAuthorRecords(records), nil
+	}, func() error {
+		if recordWrites != nil && len(writes) > 0 {
+			return recordWrites(writes)
+		}
+		return nil
 	})
 	return changed, exists, err
+}
+
+func authorRecordDigest(record AuthorRecord) (string, error) {
+	body, err := EncodeAuthors([]AuthorRecord{record})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(body)), nil
 }
 
 type KnownStateQuerier struct {
@@ -343,7 +399,8 @@ func (q *KnownStateQuerier) KnownState(ctx context.Context, kindleASIN, paperASI
 	return state, nil
 }
 
-func mutateAuthors(ctx context.Context, store ObjectStore, key string, maxRetry int, mutate func([]AuthorRecord) ([]AuthorRecord, error)) error {
+func mutateAuthors(ctx context.Context, store ObjectStore, key string, maxRetry int, mutate func([]AuthorRecord) ([]AuthorRecord, error),
+	beforeWrite func() error) error {
 	var lastErr error
 	for attempt := 0; attempt <= maxRetry; attempt++ {
 		obj, err := store.Get(ctx, key)
@@ -364,6 +421,9 @@ func mutateAuthors(ctx context.Context, store ObjectStore, key string, maxRetry 
 		}
 		if bytes.Equal(body, obj.Body) {
 			return nil
+		}
+		if err := beforeWrite(); err != nil {
+			return err
 		}
 		if err := store.Put(ctx, key, body, PutOptions{IfMatch: obj.ETag}); err != nil {
 			if errors.Is(err, ErrPreconditionFailed) && attempt < maxRetry {

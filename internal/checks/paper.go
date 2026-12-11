@@ -84,8 +84,8 @@ func (r *Runner) checkPaperBook(ctx context.Context, asin string) error {
 	return r.startCandidate(ctx, candidateWork{
 		Kind: PaperToKindle, Kindle: storage.BookRecord{Book: record}, Paper: &source,
 		PaperOtherSources: otherSources,
-		AuthorRelease:     productAuthorRelease(record, kindle.Authors), UpcomingSaved: known.UpcomingExists, Notify: !known.UpcomingExists,
-	})
+		AuthorRelease:     productAuthorRelease(record, kindle.Authors, kindle.PriceYen), UpcomingSaved: known.UpcomingExists, Notify: !known.UpcomingExists,
+	}, nil, false)
 }
 
 func (pending candidateWork) matchesPaperDate(source storage.BookRecord) bool {
@@ -220,6 +220,12 @@ func (r *Runner) matchKindleEdition(ctx context.Context, asin string, paper amaz
 			continue
 		}
 		if kindle.Format != "kindle" {
+			if prior, found := r.journal.state.PaperMatches[asin]; found && prior.KindleASIN == edition.ASIN &&
+				(kindle.Format == "paper" || kindle.Format == "other") {
+				if err := r.forgetPaperMatch(asin); err != nil {
+					return amazon.Product{}, time.Time{}, err
+				}
+			}
 			failures = append(failures, fmt.Errorf("%s: Kindle edition unavailable", edition.ASIN))
 			continue
 		}
