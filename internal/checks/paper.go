@@ -14,8 +14,8 @@ import (
 )
 
 func (r *Runner) checkPaperBook(ctx context.Context, asin string) error {
-	source, exists, err := r.paper.Record(ctx, asin)
-	if err != nil || !exists {
+	sources, err := r.paper.RecordsForASIN(ctx, asin)
+	if err != nil || len(sources) == 0 {
 		return err
 	}
 	paper, err := r.catalog.Product(ctx, asin)
@@ -30,9 +30,9 @@ func (r *Runner) checkPaperBook(ctx context.Context, asin string) error {
 	default:
 		return fmt.Errorf("paper book format unavailable for %s", asin)
 	}
-	if paper.PriceYen != nil && *paper.PriceYen > 0 && !source.Book.CurrentPrice.Valid() {
+	if paper.PriceYen != nil && *paper.PriceYen > 0 && !sources[0].Book.CurrentPrice.Valid() {
 		price := book.NewPrice(float64(*paper.PriceYen))
-		source, err = r.paper.FillMissingPrice(ctx, source, price)
+		sources, err = r.paper.FillMissingPrice(ctx, sources, price)
 		if errors.Is(err, storage.ErrTargetRemoved) {
 			return nil
 		}
@@ -40,6 +40,7 @@ func (r *Runner) checkPaperBook(ctx context.Context, asin string) error {
 			return err
 		}
 	}
+	source, otherSources := sources[0], sources[1:]
 	if prior, found := r.journal.state.PaperMatches[asin]; found && !slices.ContainsFunc(paper.Editions, func(edition amazon.Edition) bool {
 		return edition.Format == "kindle" && edition.ASIN == prior.KindleASIN
 	}) {
@@ -74,7 +75,7 @@ func (r *Runner) checkPaperBook(ctx context.Context, asin string) error {
 				return err
 			}
 			if exists && sameReleaseDay(current.ReleaseDate, release) {
-				return r.rememberPaperMatch(source, current)
+				return r.rememberPaperMatch(source, otherSources, current)
 			}
 		}
 		return nil
@@ -82,7 +83,8 @@ func (r *Runner) checkPaperBook(ctx context.Context, asin string) error {
 	record := r.bookRecord(kindle, release, book.NewPrice(float64(*kindle.PriceYen)), r.now())
 	return r.startCandidate(ctx, candidateWork{
 		Kind: PaperToKindle, Kindle: storage.BookRecord{Book: record}, Paper: &source,
-		AuthorRelease: productAuthorRelease(record, kindle.Authors), UpcomingSaved: known.UpcomingExists, Notify: !known.UpcomingExists,
+		PaperOtherSources: otherSources,
+		AuthorRelease:     productAuthorRelease(record, kindle.Authors), UpcomingSaved: known.UpcomingExists, Notify: !known.UpcomingExists,
 	})
 }
 
@@ -110,7 +112,7 @@ func (r *Runner) finishPaperCandidate(ctx context.Context, pending candidateWork
 			return err
 		}
 		if matched {
-			if err := r.rememberPaperMatch(paper, kindle); err != nil {
+			if err := r.rememberPaperMatch(paper, pending.PaperOtherSources, kindle); err != nil {
 				return err
 			}
 		}
@@ -118,14 +120,17 @@ func (r *Runner) finishPaperCandidate(ctx context.Context, pending candidateWork
 	return r.finishCandidate(kindle.ASIN, true)
 }
 
-func (r *Runner) rememberPaperMatch(paper storage.BookRecord, kindle book.KindleBook) error {
+func (r *Runner) rememberPaperMatch(paper storage.BookRecord, otherSources []storage.BookRecord, kindle book.KindleBook) error {
 	asin := paper.Book.ASIN
 	previous := r.journal.state.PaperMatches[asin]
-	if previous.KindleASIN == kindle.ASIN && sameReleaseDay(previous.ReleaseDate, kindle.ReleaseDate) && previous.Source.Matches(paper) {
+	if previous.KindleASIN == kindle.ASIN && sameReleaseDay(previous.ReleaseDate, kindle.ReleaseDate) &&
+		previous.Source.Matches(paper) && slices.EqualFunc(previous.OtherSources, otherSources, storage.BookRecord.Matches) {
 		return nil
 	}
 	return r.journal.update(func(state *candidateState) {
-		state.PaperMatches[asin] = paperMatch{Source: paper, KindleASIN: kindle.ASIN, ReleaseDate: kindle.ReleaseDate}
+		state.PaperMatches[asin] = paperMatch{
+			Source: paper, OtherSources: otherSources, KindleASIN: kindle.ASIN, ReleaseDate: kindle.ReleaseDate,
+		}
 	})
 }
 
@@ -145,6 +150,12 @@ func (r *Runner) paperQueue(ctx context.Context) ([]book.KindleBook, error) {
 	if r.journal != nil {
 		matches = r.journal.state.PaperMatches
 	}
+	sources := make(map[string][]storage.BookRecord, len(matches))
+	for _, record := range records {
+		if _, tracked := matches[record.Book.ASIN]; tracked {
+			sources[record.Book.ASIN] = append(sources[record.Book.ASIN], record)
+		}
+	}
 	var confirmed map[string][]time.Time
 	seen := make(map[string]bool, len(records))
 	queue := make([]book.KindleBook, 0, len(records))
@@ -154,7 +165,8 @@ func (r *Runner) paperQueue(ctx context.Context) ([]book.KindleBook, error) {
 			continue
 		}
 		seen[asin] = true
-		if match, found := matches[asin]; found && match.Source.Matches(record) {
+		if match, found := matches[asin]; found && match.Source.Matches(record) &&
+			slices.EqualFunc(match.OtherSources, sources[asin][1:], storage.BookRecord.Matches) {
 			if confirmed == nil {
 				confirmed, err = r.savedKindleReleaseDays(ctx)
 				if err != nil {
@@ -207,8 +219,8 @@ func (r *Runner) matchKindleEdition(ctx context.Context, asin string, paper amaz
 			}
 			continue
 		}
-		if kindle.Format != "kindle" || kindle.PriceYen == nil || *kindle.PriceYen <= 0 {
-			failures = append(failures, fmt.Errorf("%s: Kindle edition or purchase price unavailable", edition.ASIN))
+		if kindle.Format != "kindle" {
+			failures = append(failures, fmt.Errorf("%s: Kindle edition unavailable", edition.ASIN))
 			continue
 		}
 		release, err := time.Parse(time.DateOnly, kindle.ReleaseDate)
@@ -216,15 +228,22 @@ func (r *Runner) matchKindleEdition(ctx context.Context, asin string, paper amaz
 			failures = append(failures, fmt.Errorf("%s: Kindle release date unavailable", edition.ASIN))
 			continue
 		}
-		if sameReleaseDay(paperDate, release) {
-			return kindle, release, nil
-		}
-		if prior, found := r.journal.state.PaperMatches[asin]; found && prior.KindleASIN == edition.ASIN {
+		matchesPaper := sameReleaseDay(paperDate, release)
+		if prior, found := r.journal.state.PaperMatches[asin]; found && prior.KindleASIN == edition.ASIN &&
+			(!matchesPaper || !sameReleaseDay(prior.ReleaseDate, release)) {
 			if err := r.forgetPaperMatch(asin); err != nil {
 				return amazon.Product{}, time.Time{}, err
 			}
 		}
-		r.logger.Info("edition_mismatch", "asin", asin, "kindle_asin", edition.ASIN)
+		if !matchesPaper {
+			r.logger.Info("edition_mismatch", "asin", asin, "kindle_asin", edition.ASIN)
+			continue
+		}
+		if kindle.PriceYen == nil || *kindle.PriceYen <= 0 {
+			failures = append(failures, fmt.Errorf("%s: Kindle purchase price unavailable", edition.ASIN))
+			continue
+		}
+		return kindle, release, nil
 	}
 	return amazon.Product{}, time.Time{}, errors.Join(failures...)
 }

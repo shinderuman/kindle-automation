@@ -1,9 +1,2 @@
 /.env
 /kindle-automation
-.build/
-bootstrap
-*.zip
-.aws-sam/
-build.toml
-lambda-poc/node_modules/
-lambda-poc/invoke*.json

@@ -21,27 +21,33 @@ func mutateBooks(ctx context.Context, store ObjectStore, key string, maxRetry in
 
 func mutateBooksWithWrite(ctx context.Context, store ObjectStore, key string, maxRetry int,
 	mutate func([]BookRecord) ([]BookRecord, error), write func(string, func() error) error) error {
+	_, err := mutateBooksReturningBody(ctx, store, key, maxRetry, mutate, write)
+	return err
+}
+
+func mutateBooksReturningBody(ctx context.Context, store ObjectStore, key string, maxRetry int,
+	mutate func([]BookRecord) ([]BookRecord, error), write func(string, func() error) error) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= maxRetry; attempt++ {
 		obj, err := store.Get(ctx, key)
 		if err != nil {
-			return fmt.Errorf("get %s: %w", key, err)
+			return nil, fmt.Errorf("get %s: %w", key, err)
 		}
 		records, err := DecodeBooks(obj.Body)
 		if err != nil {
-			return fmt.Errorf("decode %s: %w", key, err)
+			return nil, fmt.Errorf("decode %s: %w", key, err)
 		}
 		next, err := mutate(records)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		next = dedupAndSortBookRecords(next)
 		body, err := EncodeBooks(next)
 		if err != nil {
-			return fmt.Errorf("encode %s: %w", key, err)
+			return nil, fmt.Errorf("encode %s: %w", key, err)
 		}
 		if bytes.Equal(body, obj.Body) {
-			return nil
+			return body, nil
 		}
 		var attempted bool
 		var putErr error
@@ -68,11 +74,11 @@ func mutateBooksWithWrite(ctx context.Context, store ObjectStore, key string, ma
 				lastErr = err
 				continue
 			}
-			return fmt.Errorf("put %s: %w", key, err)
+			return nil, fmt.Errorf("put %s: %w", key, err)
 		}
-		return nil
+		return body, nil
 	}
-	return fmt.Errorf("merge %s failed after %d retries: %w", key, maxRetry, lastErr)
+	return nil, fmt.Errorf("merge %s failed after %d retries: %w", key, maxRetry, lastErr)
 }
 
 func UpdateOneBook(ctx context.Context, store ObjectStore, key, asin string, update func(book.KindleBook) book.KindleBook) (bool, error) {

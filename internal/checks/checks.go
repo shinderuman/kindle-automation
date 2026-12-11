@@ -181,7 +181,10 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 		for _, author := range book.DedupAuthors(authors) {
 			list = append(list, author.Name)
 		}
-		check = func(ctx context.Context, author string) error { return r.checkAuthor(ctx, author, list) }
+		excludedProducts := make(map[string]bool)
+		check = func(ctx context.Context, author string) error {
+			return r.checkAuthor(ctx, author, list, excludedProducts)
+		}
 	case PaperToKindle:
 		targets, err := r.paperQueue(ctx)
 		if err != nil {

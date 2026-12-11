@@ -98,7 +98,8 @@ func (r *Runner) startCandidate(ctx context.Context, pending candidateWork) erro
 				authors = append(authors, author)
 			}
 		}
-		if !slices.Equal(authors, previousAuthors) || !release.matches(previous) {
+		refreshed := current.refreshUpcoming(release)
+		if !slices.Equal(authors, previousAuthors) || !release.matches(previous) || refreshed {
 			current.Author, current.Coauthors = "", nil
 			if len(authors) > 0 {
 				current.Author, current.Coauthors = authors[0], authors[1:]
@@ -129,8 +130,7 @@ func (pending candidateWork) save(state *candidateState) {
 }
 
 func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, resume bool) error {
-	bookRecord := pending.Kindle.Book
-	asin := bookRecord.ASIN
+	asin := pending.Kindle.Book.ASIN
 	var trackedAuthor bool
 	if pending.Kind == NewRelease {
 		var err error
@@ -139,6 +139,7 @@ func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, r
 			return err
 		}
 	}
+	bookRecord := pending.Kindle.Book
 	if pending.NotificationStarted {
 		r.logger.WarnContext(ctx, "candidate_notification_outcome_unknown", "asin", asin)
 		return r.finishCandidate(asin, true)
@@ -167,7 +168,8 @@ func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, r
 			}
 		}
 	}
-	if pending.Kind == NewRelease && (!trackedAuthor || !releaseDayJST(bookRecord.ReleaseDate).After(r.now())) {
+	if pending.Kind == NewRelease && (!trackedAuthor ||
+		(!pending.NotificationReady && !releaseDayJST(bookRecord.ReleaseDate).After(r.now()))) {
 		return r.finishStaleCandidate(ctx, pending)
 	}
 	if pending.NotificationReady {
@@ -231,6 +233,21 @@ func (pending candidateWork) needsAuthorProduct() bool {
 	return pending.Kind == PaperToKindle && !release.FromProduct || release.FromProduct && len(release.Contributors) == 0
 }
 
+func (pending candidateWork) canRefreshUpcoming() bool {
+	return pending.Kind == NewRelease && !pending.UpcomingSaved && pending.UpcomingRevision == "" &&
+		!pending.NotificationReady && !pending.NotificationStarted
+}
+
+func (pending *candidateWork) refreshUpcoming(release candidateAuthorRelease) bool {
+	if !pending.canRefreshUpcoming() || !release.FromProduct {
+		return false
+	}
+	record := &pending.Kindle.Book
+	changed := record.Title != release.Title || !record.ReleaseDate.Equal(release.Date)
+	record.Title, record.ReleaseDate = release.Title, release.Date
+	return changed
+}
+
 func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWork) (bool, error) {
 	authors := pending.authors()
 	if len(authors) == 0 {
@@ -251,11 +268,26 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 		pending.AuthorRelease = productAuthorRelease(record, product.Authors)
 	}
 	release := pending.authorRelease()
+	if release.FromProduct {
+		authors = slices.DeleteFunc(slices.Clone(authors), func(author string) bool {
+			return !authorMatches(author, release.Contributors)
+		})
+	}
+	if pending.Kind == NewRelease && release.FromProduct && r.excludesTitle(release.Title) {
+		if !pending.NotificationReady || len(authors) == 0 {
+			return false, nil
+		}
+		tracked, err := r.authors.Authors(ctx)
+		if err != nil {
+			return false, err
+		}
+		return slices.ContainsFunc(tracked, func(author book.Author) bool {
+			return slices.Contains(authors, author.Name)
+		}), nil
+	}
+	pending.refreshUpcoming(release)
 	var tracked bool
 	for _, author := range authors {
-		if release.FromProduct && !authorMatches(author, release.Contributors) {
-			continue
-		}
 		_, exists, err := r.authors.ApplyLatestRelease(ctx, author, release.Date, release.Title, release.URL)
 		if err != nil {
 			return false, err
@@ -318,17 +350,21 @@ func (r *Runner) saveUpcoming(ctx context.Context, pending *candidateWork) error
 			return err
 		}
 		pending.UpcomingRevision = revision
-		if err := r.journal.updateBeforeRequest(pending.save); err != nil {
+		if err := r.journal.updateBeforeRequest(ctx, pending.save); err != nil {
 			pending.UpcomingRevision = ""
 			return err
+		}
+		if err := ctx.Err(); err != nil {
+			pending.UpcomingRevision = ""
+			return errors.Join(err, r.journal.abortBeforeRequest())
 		}
 		writeAttempted = true
 		err := put()
 		if errors.Is(err, storage.ErrPreconditionFailed) || errors.Is(err, storage.ErrWriteRejected) {
 			pending.UpcomingRevision = ""
 			writeAttempted = false
-			if journalErr := r.savePending(*pending); journalErr != nil {
-				return journalErr
+			if journalErr := r.journal.abortBeforeRequest(); journalErr != nil {
+				return fmt.Errorf("restore candidate after rejected Upcoming write (%v): %w", err, journalErr)
 			}
 		}
 		return err
@@ -384,19 +420,20 @@ func (r *Runner) sendCandidate(ctx context.Context, pending candidateWork) error
 		if !exists {
 			return r.finishCandidate(asin, true)
 		}
-		if err := r.rememberPaperMatch(paper, latest); err != nil {
+		if err := r.rememberPaperMatch(paper, pending.PaperOtherSources, latest); err != nil {
 			return err
 		}
 		pending.Paper = &paper
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	message := candidateNotification(pending, latest)
 	pending.NotificationStarted = true
-	if err := r.journal.updateBeforeRequest(pending.save); err != nil {
+	if err := r.journal.updateBeforeRequest(ctx, pending.save); err != nil {
 		return err
 	}
-	if err := r.notify.Notify(ctx, candidateNotification(pending, latest)); err != nil {
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, r.journal.abortBeforeRequest())
+	}
+	if err := r.notify.Notify(context.WithoutCancel(ctx), message); err != nil {
 		r.logger.ErrorContext(ctx, "candidate_notification_failed", "asin", asin, "error", err)
 	}
 	return r.finishCandidate(asin, true)

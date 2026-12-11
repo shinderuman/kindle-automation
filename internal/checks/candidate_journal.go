@@ -17,18 +17,17 @@ import (
 )
 
 type CandidateJournal struct {
-	path        string
-	mu          sync.Mutex
-	state       candidateState
-	syncDir     func(string) error
-	rename      func(string, string) error
-	syncRequest func(*os.File) error
+	path            string
+	mu              sync.Mutex
+	state           candidateState
+	previousRequest candidateState
+	requestNotSent  bool
+	syncDir         func(string) error
+	rename          func(string, string) error
+	syncRequest     func(*os.File) error
 }
 
-const (
-	requestArmed    = "request-armed\n"
-	requestCanceled = "request-canceled\n"
-)
+const requestArmed = "request-armed\n"
 
 type candidateState struct {
 	Seen          map[string]bool
@@ -38,9 +37,10 @@ type candidateState struct {
 }
 
 type paperMatch struct {
-	Source      storage.BookRecord
-	KindleASIN  string
-	ReleaseDate time.Time
+	Source       storage.BookRecord
+	OtherSources []storage.BookRecord `json:",omitempty"`
+	KindleASIN   string
+	ReleaseDate  time.Time
 }
 
 type candidateWork struct {
@@ -51,6 +51,7 @@ type candidateWork struct {
 	AuthorRelease       *candidateAuthorRelease `json:",omitempty"`
 	AuthorsApplied      bool                    `json:",omitempty"`
 	Paper               *storage.BookRecord     `json:",omitempty"`
+	PaperOtherSources   []storage.BookRecord    `json:",omitempty"`
 	Notify              bool
 	UpcomingSaved       bool
 	UpcomingRevision    string `json:",omitempty"`
@@ -139,6 +140,7 @@ func (j *CandidateJournal) update(change func(*candidateState)) error {
 			return err
 		}
 	}
+	j.previousRequest = candidateState{}
 	return j.updateState(change)
 }
 
@@ -202,34 +204,63 @@ func readCandidateState(path string) (candidateState, error) {
 	return state, err
 }
 
-func (j *CandidateJournal) updateBeforeRequest(change func(*candidateState)) error {
+func (j *CandidateJournal) updateBeforeRequest(ctx context.Context, change func(*candidateState)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if j.path == "" {
+		j.previousRequest = j.state
 		return j.updateState(change)
 	}
 	if err := j.recoverBeforeRequest(); err != nil {
 		return err
 	}
-	if _, err := j.write(j.path+".before-request", j.state); err != nil {
+	previous := j.state
+	if _, err := j.write(j.path+".before-request", previous); err != nil {
 		return fmt.Errorf("prepare journal recovery before request: %w", err)
 	}
 	if err := j.updateState(change); err != nil {
-		return errors.Join(err, j.recoverBeforeRequest())
+		return errors.Join(err, j.abortBeforeRequest())
 	}
-	if err := j.armBeforeRequest(); err != nil {
-		return errors.Join(err, j.recoverBeforeRequest())
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, j.abortBeforeRequest())
+	}
+	if err := j.armBeforeRequest(previous); err != nil {
+		return errors.Join(err, j.abortBeforeRequest())
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, j.abortBeforeRequest())
 	}
 	return nil
 }
 
-func (j *CandidateJournal) armBeforeRequest() error {
-	if err := j.appendRequestMarker(requestArmed); err != nil {
-		return fmt.Errorf("arm journal request: %w", errors.Join(err, j.appendRequestMarker(requestCanceled)))
+func (j *CandidateJournal) abortBeforeRequest() error {
+	if j.path == "" {
+		j.state = j.previousRequest
+		j.previousRequest = candidateState{}
+		return nil
 	}
-	return nil
+	j.requestNotSent = true
+	return j.recoverBeforeRequest()
 }
 
-func (j *CandidateJournal) appendRequestMarker(marker string) error {
-	file, err := os.OpenFile(j.path+".before-request", os.O_WRONLY|os.O_APPEND, 0)
+func (j *CandidateJournal) armBeforeRequest(previous candidateState) error {
+	staged, err := j.stage(previous)
+	if err != nil {
+		return fmt.Errorf("stage journal request marker: %w", err)
+	}
+	defer os.Remove(staged)
+	if err := j.appendRequestMarker(staged, requestArmed); err != nil {
+		return fmt.Errorf("arm journal request: %w", err)
+	}
+	if err := j.rename(staged, j.path+".before-request"); err != nil {
+		return fmt.Errorf("publish journal request marker: %w", err)
+	}
+	return j.syncDir(filepath.Dir(j.path))
+}
+
+func (j *CandidateJournal) appendRequestMarker(path, marker string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		return fmt.Errorf("open journal request marker: %w", err)
 	}
@@ -242,15 +273,32 @@ func (j *CandidateJournal) appendRequestMarker(marker string) error {
 
 func (j *CandidateJournal) recoverBeforeRequest() error {
 	path := j.path + ".before-request"
-	data, err := os.ReadFile(path)
+	unsentPath := j.path + ".request-unsent"
+	data, err := os.ReadFile(unsentPath)
+	if err == nil {
+		path = unsentPath
+	} else if errors.Is(err, os.ErrNotExist) {
+		data, err = os.ReadFile(path)
+	}
 	if errors.Is(err, os.ErrNotExist) {
+		j.requestNotSent = false
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("read journal recovery: %w", err)
 	}
 	encoded, marker, _ := bytes.Cut(data, []byte("\n"))
-	armed := string(marker) == requestArmed
+	armed := path != unsentPath && string(marker) == requestArmed
+	var preserveErr error
+	if armed && j.requestNotSent {
+		armed = false
+		if err := j.rename(path, unsentPath); err == nil {
+			path = unsentPath
+			preserveErr = j.syncDir(filepath.Dir(j.path))
+		} else {
+			preserveErr = errors.Join(err, j.appendRequestMarker(path, "request-canceled\n"))
+		}
+	}
 	if !armed {
 		var previous candidateState
 		if err := json.Unmarshal(encoded, &previous); err != nil {
@@ -258,12 +306,13 @@ func (j *CandidateJournal) recoverBeforeRequest() error {
 		}
 		j.state = previous
 		if _, err := j.write(j.path, previous); err != nil {
-			return fmt.Errorf("restore journal before request: %w", err)
+			return errors.Join(preserveErr, fmt.Errorf("restore journal before request: %w", err))
 		}
 	}
 	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("remove journal recovery: %w", err)
 	}
+	j.requestNotSent = false
 	if armed {
 		return nil
 	}

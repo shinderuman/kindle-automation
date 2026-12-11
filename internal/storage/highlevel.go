@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"time"
 
@@ -48,27 +49,56 @@ func (s *BookFileStore) UpdateOneBook(ctx context.Context, asin string, update f
 	return UpdateOneBook(ctx, s.store, s.key, asin, update)
 }
 
-func (s *BookFileStore) FillMissingPrice(ctx context.Context, checked BookRecord, price book.Price) (BookRecord, error) {
-	updated := checked
-	if checked.Book.CurrentPrice.Valid() || checked.Extra["CurrentPrice"] != nil {
-		return updated, nil
+func (s *BookFileStore) FillMissingPrice(ctx context.Context, checked []BookRecord, price book.Price) ([]BookRecord, error) {
+	if len(checked) == 0 {
+		return nil, ErrTargetRemoved
+	}
+	updated := checked[0]
+	asin := updated.Book.ASIN
+	if updated.Book.CurrentPrice.Valid() || updated.Extra["CurrentPrice"] != nil {
+		return checked, nil
 	}
 	updated.Book.CurrentPrice = price
-	if !checked.Book.MaxPrice.Valid() && checked.Extra["MaxPrice"] == nil {
+	if !updated.Book.MaxPrice.Valid() && updated.Extra["MaxPrice"] == nil {
 		updated.Book.MaxPrice = price
 	}
-	err := mutateBooks(ctx, s.store, s.key, defaultMergeRetries, func(records []BookRecord) ([]BookRecord, error) {
-		index := findBookIndex(records, checked.Book.ASIN)
+	body, err := mutateBooksReturningBody(ctx, s.store, s.key, defaultMergeRetries, func(records []BookRecord) ([]BookRecord, error) {
+		index := findBookIndex(records, asin)
 		if index == -1 {
 			return nil, ErrTargetRemoved
 		}
-		if !records[index].Matches(checked) {
-			return nil, fmt.Errorf("book %s: %w", checked.Book.ASIN, ErrTargetChanged)
+		if !slices.EqualFunc(bookRecordsForASIN(records, asin), checked, BookRecord.Matches) {
+			return nil, fmt.Errorf("book %s: %w", asin, ErrTargetChanged)
 		}
 		records[index].Book = updated.Book
 		return records, nil
-	})
-	return updated, err
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	saved, err := DecodeBooks(body)
+	if err != nil {
+		return nil, err
+	}
+	return bookRecordsForASIN(saved, asin), nil
+}
+
+func (s *BookFileStore) RecordsForASIN(ctx context.Context, asin string) ([]BookRecord, error) {
+	records, err := s.Records(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return bookRecordsForASIN(records, asin), nil
+}
+
+func bookRecordsForASIN(records []BookRecord, asin string) []BookRecord {
+	var matching []BookRecord
+	for _, record := range records {
+		if record.Book.ASIN == asin {
+			matching = append(matching, record)
+		}
+	}
+	return matching
 }
 
 func (s *BookFileStore) Upsert(ctx context.Context, b book.KindleBook) error {
