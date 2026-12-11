@@ -16,8 +16,9 @@ import (
 )
 
 type testCatalog struct {
-	products map[string]amazon.Product
-	hits     map[string][]amazon.SearchHit
+	products   map[string]amazon.Product
+	hits       map[string][]amazon.SearchHit
+	authorHits map[string]map[string][]amazon.SearchHit
 }
 
 func (c testCatalog) Product(_ context.Context, asin string) (amazon.Product, error) {
@@ -28,7 +29,10 @@ func (c testCatalog) Product(_ context.Context, asin string) (amazon.Product, er
 	return product, nil
 }
 
-func (c testCatalog) Search(_ context.Context, _, scope string) ([]amazon.SearchHit, error) {
+func (c testCatalog) Search(_ context.Context, author, scope string) ([]amazon.SearchHit, error) {
+	if c.authorHits != nil {
+		return c.authorHits[author][scope], nil
+	}
 	return c.hits[scope], nil
 }
 

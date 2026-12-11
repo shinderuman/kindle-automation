@@ -833,15 +833,29 @@ func TestRevalidatedNewReleaseUsesFreshDateWithoutReplacingSavedBook(t *testing.
 }
 
 func TestRetriedNewReleaseCorrectsOnlyPreviouslyWrittenAuthorValue(t *testing.T) {
-	for _, mode := range []string{"earlier release", "new title only", "manual title", "different ASIN", "duplicate author", "journal write failure", "verified first"} {
+	for _, mode := range []string{"earlier release", "new title only", "manual title", "different ASIN", "duplicate author",
+		"merged authors", "merged manual row", "journal write failure", "verified first"} {
 		t.Run(mode, func(t *testing.T) {
 			store, keys := checkFixtures()
 			hit := sampleKindleHit()
 			hit.ReleaseDate = "2026-12-25"
-			if mode == "duplicate author" {
+			switch mode {
+			case "duplicate author":
 				store.Seed(keys.Authors, `[
 					{"Name":"篠浦知螺","URL":"https://www.amazon.co.jp/dp/4040765451","Custom":"keep"},
 					{"Name":"篠浦知螺","URL":"https://www.amazon.co.jp/dp/4040765451","Custom":"manual",
+					 "LatestReleaseDate":"2026-12-25T00:00:00Z","LatestReleaseTitle":"新刊",
+					 "LatestReleaseURL":"https://www.amazon.co.jp/dp/B0HN1P7RV5"}
+				]`)
+			case "merged authors":
+				store.Seed(keys.Authors, `[
+					{"Name":"篠浦知螺","URL":"https://www.amazon.co.jp/dp/4040765451","Custom":"keep"},
+					{"Name":"篠浦知螺","URL":"https://www.amazon.co.jp/dp/4040765451","Memo":"keep too"}
+				]`)
+			case "merged manual row":
+				store.Seed(keys.Authors, `[
+					{"Name":"篠浦知螺","URL":"https://www.amazon.co.jp/dp/4040765451","Custom":"keep"},
+					{"Name":"篠浦知螺","URL":"https://www.amazon.co.jp/dp/4040765451","Memo":"manual",
 					 "LatestReleaseDate":"2026-12-25T00:00:00Z","LatestReleaseTitle":"新刊",
 					 "LatestReleaseURL":"https://www.amazon.co.jp/dp/B0HN1P7RV5"}
 				]`)
@@ -930,13 +944,21 @@ func TestRetriedNewReleaseCorrectsOnlyPreviouslyWrittenAuthorValue(t *testing.T)
 			} else if !strings.Contains(got, corrected) || !strings.Contains(got, newDate) || !strings.Contains(got, `"Custom": "keep"`) {
 				t.Fatalf("author correction=%s", got)
 			}
-			if mode == "duplicate author" {
+			if mode == "merged authors" {
+				authors, err := storage.DecodeAuthors([]byte(got))
+				if err != nil || len(authors) != 1 || string(authors[0].Extra["Memo"]) != `"keep too"` ||
+					authors[0].Author.LatestReleaseTitle != corrected {
+					t.Fatalf("merged author was not corrected: %s error=%v", got, err)
+				}
+			}
+			if mode == "duplicate author" || mode == "merged manual row" {
 				authors, err := storage.DecodeAuthors([]byte(got))
 				if err != nil || len(authors) != 2 {
 					t.Fatalf("authors=%s error=%v", got, err)
 				}
 				for _, author := range authors {
-					if string(author.Extra["Custom"]) == `"manual"` && author.Author.LatestReleaseTitle != hit.Title {
+					if (string(author.Extra["Custom"]) == `"manual"` || string(author.Extra["Memo"]) == `"manual"`) &&
+						author.Author.LatestReleaseTitle != hit.Title {
 						t.Fatalf("other author row changed: %s", got)
 					}
 				}
@@ -945,11 +967,255 @@ func TestRetriedNewReleaseCorrectsOnlyPreviouslyWrittenAuthorValue(t *testing.T)
 	}
 }
 
+func TestResumedNewReleaseUpdatesCoauthorsWithoutRenotifying(t *testing.T) {
+	for _, mode := range []string{"unsaved", "notification ready, owner search", "notification ready, coauthor search"} {
+		ready := mode != "unsaved"
+		t.Run(mode, func(t *testing.T) {
+			store, keys := checkFixtures()
+			store.Seed(keys.Authors, `[{"Name":"作者A"},{"Name":"作者B"}]`)
+			hit := sampleKindleHit()
+			hit.Authors = []string{"作者A"}
+			path := filepath.Join(t.TempDir(), "candidates.json")
+			first, _ := testRunner(rejectUpcomingStore{ObjectStore: store}, keys,
+				testCatalog{authorHits: map[string]map[string][]amazon.SearchHit{"作者A": {"kindle": {hit}}}})
+			first.journal = NewCandidateJournal(path)
+			if err := first.Run(t.Context(), NewRelease); !errors.Is(err, storage.ErrWriteRejected) {
+				t.Fatalf("initial error=%v", err)
+			}
+			pending := first.journal.state.Pending[hit.ASIN]
+			if pending.Author != "作者A" || len(pending.Coauthors) != 0 {
+				t.Fatalf("initial candidate=%+v", pending)
+			}
+			if ready {
+				pending.UpcomingSaved, pending.NotificationReady = true, true
+				pending.AuthorRelease = productAuthorRelease(pending.Kindle.Book, hit.Authors, hit.PriceYen)
+				for _, key := range []string{keys.Upcoming, keys.Notified} {
+					if _, err := storage.NewBookFileStore(store, key).InsertIfMissing(t.Context(), pending.Kindle.Book); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := first.savePending(pending); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hit.Authors = []string{"作者A", "作者B"}
+			catalog := confirmedHitCatalog(hit)
+			searchAuthor := "作者B"
+			if mode == "notification ready, owner search" {
+				searchAuthor = "作者A"
+			}
+			catalog.authorHits = map[string]map[string][]amazon.SearchHit{searchAuthor: {"kindle": {hit}}}
+			restarted, out := testRunner(store, keys, catalog)
+			restarted.journal = NewCandidateJournal(path)
+			for range 2 {
+				if err := restarted.Run(t.Context(), NewRelease); err != nil {
+					t.Fatal(err)
+				}
+			}
+			authors, err := restarted.authors.Authors(t.Context())
+			if err != nil || len(authors) != 2 || len(out.messages) != 1 {
+				t.Fatalf("authors=%+v error=%v notifications=%v", authors, err, out.messages)
+			}
+			for _, author := range authors {
+				if !strings.Contains(author.LatestReleaseURL, hit.ASIN) {
+					t.Fatalf("author not updated: %+v", author)
+				}
+			}
+		})
+	}
+}
+
+func TestRejectedContributorRestoresOnlyUnchangedAuthorRows(t *testing.T) {
+	for _, mode := range []string{"owned", "manual edit", "different release"} {
+		t.Run(mode, func(t *testing.T) {
+			store, keys := checkFixtures()
+			store.Seed(keys.Authors, `[
+				{"Name":"作者A","LatestReleaseDate":"2026-12-01","LatestReleaseTitle":"一冊目","Memo":"first"},
+				{"Name":"作者A","LatestReleaseDate":"2026-12-02","LatestReleaseTitle":"二冊目","Custom":"second"},
+				{"Name":"作者B"}
+			]`)
+			stale := sampleKindleHit()
+			stale.Authors = []string{"作者A"}
+			path := filepath.Join(t.TempDir(), "candidates.json")
+			first, _ := testRunner(rejectUpcomingStore{ObjectStore: store}, keys,
+				testCatalog{authorHits: map[string]map[string][]amazon.SearchHit{"作者A": {"kindle": {stale}}}})
+			first.journal = NewCandidateJournal(path)
+			if err := first.Run(t.Context(), NewRelease); !errors.Is(err, storage.ErrWriteRejected) {
+				t.Fatalf("initial error=%v", err)
+			}
+			updated := mustObject(t, store, keys.Authors)
+			rows, err := storage.DecodeAuthors([]byte(updated))
+			if err != nil || len(rows) != 2 || !strings.Contains(updated, stale.ASIN) {
+				t.Fatalf("initial authors=%s error=%v", updated, err)
+			}
+			switch mode {
+			case "manual edit":
+				store.Seed(keys.Authors, strings.Replace(updated, stale.Title, "手動題名", 1))
+			case "different release":
+				store.Seed(keys.Authors, strings.ReplaceAll(updated, stale.ASIN, "B0HH8R286V"))
+			}
+			verified := stale
+			verified.Authors = []string{"作者B"}
+			catalog := confirmedHitCatalog(verified)
+			catalog.authorHits = map[string]map[string][]amazon.SearchHit{
+				"作者A": {"kindle": {stale}}, "作者B": {"kindle": {verified}},
+			}
+			restarted, out := testRunner(store, keys, catalog)
+			restarted.journal = NewCandidateJournal(path)
+			if err := restarted.Run(t.Context(), NewRelease); err != nil || len(out.messages) != 1 ||
+				!strings.Contains(out.messages[0], "作者B") {
+				t.Fatalf("retry error=%v notifications=%v", err, out.messages)
+			}
+			restarted, nextOut := testRunner(store, keys, catalog)
+			restarted.journal = NewCandidateJournal(path)
+			if err := restarted.Run(t.Context(), NewRelease); err != nil || len(nextOut.messages) != 0 {
+				t.Fatalf("stale card retry error=%v notifications=%v", err, nextOut.messages)
+			}
+			rows, err = storage.DecodeAuthors([]byte(mustObject(t, store, keys.Authors)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var titles []string
+			for _, row := range rows {
+				if row.Author.Name == "作者A" {
+					titles = append(titles, row.Author.LatestReleaseTitle)
+					if mode == "different release" && !strings.Contains(row.Author.LatestReleaseURL, "B0HH8R286V") {
+						t.Fatalf("unrelated release was reverted: %+v", row)
+					}
+				}
+			}
+			want := []string{"二冊目", "一冊目"}
+			switch mode {
+			case "manual edit":
+				want = []string{"手動題名"}
+			case "different release":
+				want = []string{stale.Title}
+			}
+			if !slices.Equal(titles, want) {
+				t.Fatalf("author A titles=%v want=%v", titles, want)
+			}
+			if body := mustObject(t, store, keys.Authors); !strings.Contains(body, `"Memo": "first"`) ||
+				!strings.Contains(body, `"Custom": "second"`) {
+				t.Fatalf("unknown fields lost: %s", body)
+			}
+		})
+	}
+}
+
+func TestRejectedSearchContributorRequiresProductWithoutPendingCandidate(t *testing.T) {
+	store, keys := checkFixtures()
+	store.Seed(keys.Authors, `[{"Name":"作者 A"}]`)
+	stale := sampleKindleHit()
+	stale.Authors = []string{"作者 A"}
+	verified := stale
+	verified.Authors = []string{"作者B"}
+	path := filepath.Join(t.TempDir(), "candidates.json")
+	catalog := confirmedHitCatalog(verified)
+	catalog.authorHits = map[string]map[string][]amazon.SearchHit{
+		"作者 A": {"books": {{Edition: stale.Edition, LinkedEdition: true}}},
+	}
+	runner, out := testRunner(store, keys, catalog)
+	runner.journal = NewCandidateJournal(path)
+	if err := runner.Run(t.Context(), NewRelease); err != nil || len(out.messages) != 0 || len(runner.journal.state.Pending) != 0 {
+		t.Fatalf("first error=%v notifications=%v", err, out.messages)
+	}
+	store.Seed(keys.Authors, `[{"Name":"作者A"}]`)
+	catalog.authorHits = map[string]map[string][]amazon.SearchHit{"作者A": {"kindle": {stale}}}
+	restarted, out := testRunner(store, keys, catalog)
+	restarted.journal = NewCandidateJournal(path)
+	var lookups []string
+	restarted.catalog = catalogBeforeProduct{testCatalog: catalog, before: func(id string) { lookups = append(lookups, id) }}
+	if err := restarted.Run(t.Context(), NewRelease); err != nil || !slices.Equal(lookups, []string{stale.ASIN}) ||
+		len(out.messages) != 0 || mustObject(t, store, keys.Upcoming) != "[]" ||
+		strings.Contains(mustObject(t, store, keys.Authors), stale.ASIN) {
+		t.Fatalf("repeat error=%v lookups=%v notifications=%v", err, lookups, out.messages)
+	}
+}
+
+func TestRejectedAuthorWriteDoesNotClaimAnotherWritersUpdate(t *testing.T) {
+	store, keys := checkFixtures()
+	store.Seed(keys.Authors, `[{"Name":"作者A"},{"Name":"作者B"}]`)
+	hit := sampleKindleHit()
+	hit.Authors = []string{"作者A"}
+	date, err := time.Parse(time.DateOnly, hit.ReleaseDate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := storage.NewAuthorFileStore(store, keys.Authors)
+	conflict := &storeBeforePut{ObjectStore: rejectUpcomingStore{ObjectStore: store}, key: keys.Authors, run: func() {
+		url := "https://www.amazon.co.jp/dp/" + hit.ASIN
+		if changed, err := writer.UpdateLatestRelease(t.Context(), "作者A", date, hit.Title, url); err != nil || !changed {
+			t.Fatalf("other writer changed=%v error=%v", changed, err)
+		}
+	}}
+	path := filepath.Join(t.TempDir(), "candidates.json")
+	first, _ := testRunner(conflict, keys, testCatalog{authorHits: map[string]map[string][]amazon.SearchHit{
+		"作者A": {"kindle": {hit}},
+	}})
+	first.journal = NewCandidateJournal(path)
+	if err := first.Run(t.Context(), NewRelease); !errors.Is(err, storage.ErrWriteRejected) {
+		t.Fatalf("first error=%v", err)
+	}
+	if history := first.journal.state.Pending[hit.ASIN].AuthorReleaseWrites["作者A"]; len(history) != 0 {
+		t.Fatalf("rejected author attempt retained: %+v", history)
+	}
+	hit.Authors = []string{"作者B"}
+	restarted, _ := testRunner(store, keys, confirmedHitCatalog(hit))
+	restarted.journal = NewCandidateJournal(path)
+	if err := restarted.Run(t.Context(), NewRelease); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"作者A", "作者B"} {
+		authors, err := writer.Authors(t.Context())
+		if err != nil || !slices.ContainsFunc(authors, func(author book.Author) bool {
+			return author.Name == name && strings.Contains(author.LatestReleaseURL, hit.ASIN)
+		}) {
+			t.Fatalf("author %s not preserved: %+v error=%v", name, authors, err)
+		}
+	}
+}
+
+func TestRejectingTwoCandidatesDoesNotRestoreTheEarlierRejectedRelease(t *testing.T) {
+	store, keys := checkFixtures()
+	store.Seed(keys.Authors, `[
+		{"Name":"作者A","LatestReleaseDate":"2026-12-01","LatestReleaseTitle":"元の最新作"},
+		{"Name":"作者B"}
+	]`)
+	earlier, later := sampleKindleHit(), sampleKindleHit()
+	earlier.Authors = []string{"作者A"}
+	later.Authors = earlier.Authors
+	later.ASIN, later.ReleaseDate = "B0JN1P7RV5", "2026-12-25"
+	path := filepath.Join(t.TempDir(), "candidates.json")
+	first, _ := testRunner(rejectUpcomingStore{ObjectStore: store}, keys,
+		testCatalog{authorHits: map[string]map[string][]amazon.SearchHit{"作者A": {"kindle": {earlier, later}}}})
+	first.journal = NewCandidateJournal(path)
+	if err := first.Run(t.Context(), NewRelease); !errors.Is(err, storage.ErrWriteRejected) ||
+		len(first.journal.state.Pending) != 2 || !strings.Contains(mustObject(t, store, keys.Authors), later.ASIN) {
+		t.Fatalf("first error=%v pending=%d authors=%s", err, len(first.journal.state.Pending), mustObject(t, store, keys.Authors))
+	}
+	earlier.Authors, later.Authors = []string{"作者B"}, []string{"作者B"}
+	catalog := confirmedHitCatalog(earlier)
+	catalog.products[later.ASIN] = confirmedHitCatalog(later).products[later.ASIN]
+	restarted, out := testRunner(store, keys, catalog)
+	restarted.journal = NewCandidateJournal(path)
+	if err := restarted.Run(t.Context(), NewRelease); err != nil || len(out.messages) != 2 {
+		t.Fatalf("retry error=%v notifications=%v", err, out.messages)
+	}
+	authors, err := restarted.authors.Authors(t.Context())
+	if err != nil || !slices.ContainsFunc(authors, func(author book.Author) bool {
+		return author.Name == "作者A" && author.LatestReleaseTitle == "元の最新作"
+	}) {
+		t.Fatalf("rejected release restored: %+v error=%v", authors, err)
+	}
+}
+
 func TestTransientResumeLookupFailureStillAllowsSearchToVerifyNewRelease(t *testing.T) {
 	store, keys := checkFixtures()
 	hit := sampleKindleHit()
 	catalog := testCatalog{
-		hits:     map[string][]amazon.SearchHit{"books": {{Edition: hit.Edition, LinkedEdition: true}}},
+		hits: map[string][]amazon.SearchHit{
+			"kindle": {hit}, "books": {{Edition: hit.Edition, LinkedEdition: true}},
+		},
 		products: make(map[string]amazon.Product),
 	}
 	runner, out := testRunner(store, keys, catalog)
@@ -970,11 +1236,11 @@ func TestTransientResumeLookupFailureStillAllowsSearchToVerifyNewRelease(t *test
 	record := runner.bookRecord(product, date, book.NewPrice(773), runner.now())
 	if err := runner.savePending(candidateWork{
 		Kind: NewRelease, Kindle: storage.BookRecord{Book: record}, Author: hit.Authors[0], Notify: true,
-		AuthorRelease: productAuthorRelease(record, nil, nil),
+		AuthorRelease: productAuthorRelease(record, hit.Authors, hit.PriceYen),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := runner.Run(t.Context(), NewRelease); err == nil || attempts != 2 || len(out.messages) != 0 {
+	if err := runner.Run(t.Context(), NewRelease); err == nil || attempts != 2 || len(out.messages) != 1 {
 		t.Fatalf("first run error=%v attempts=%d notifications=%v", err, attempts, out.messages)
 	}
 	if err := runner.Run(t.Context(), NewRelease); err != nil || len(out.messages) != 1 {
@@ -1065,7 +1331,7 @@ func TestRefreshedPendingNewReleaseSavesLatestProductDetailsAfterRestart(t *test
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := first.checkAuthor(t.Context(), hit.Authors[0], hit.Authors, make(map[string]bool)); !errors.Is(err, storage.ErrWriteRejected) {
+	if err := first.checkAuthor(t.Context(), hit.Authors[0], hit.Authors, newReleaseChecks()); !errors.Is(err, storage.ErrWriteRejected) {
 		t.Fatalf("first error=%v", err)
 	}
 	if got := first.journal.state.Pending[hit.ASIN].Kindle.Book; got.Title != product.Title ||
@@ -1106,15 +1372,15 @@ func TestLinkedEditionDiscardsUnwrittenNewReleaseWithExcludedTitle(t *testing.T)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	excludedProducts := make(map[string]bool)
+	releaseRun := newReleaseChecks()
 	const coauthor = "共著者"
 	hit.Authors = append(hit.Authors, coauthor)
-	if err := first.checkAuthor(t.Context(), hit.Authors[0], hit.Authors, excludedProducts); err != nil {
+	if err := first.checkAuthor(t.Context(), hit.Authors[0], hit.Authors, releaseRun); err != nil {
 		t.Fatal(err)
 	}
 	catalog.hits = map[string][]amazon.SearchHit{"kindle": {hit}}
 	first.catalog = catalog
-	if err := first.checkAuthor(t.Context(), coauthor, hit.Authors, excludedProducts); err != nil {
+	if err := first.checkAuthor(t.Context(), coauthor, hit.Authors, releaseRun); err != nil {
 		t.Fatal(err)
 	}
 	restarted, out := testRunner(store, keys, testCatalog{})
@@ -1838,28 +2104,66 @@ func TestRefutedPaperMatchStaysInvalidWhenAnotherEditionFails(t *testing.T) {
 }
 
 func TestOnlyConfirmedNonKindleFormatInvalidatesPaperMatch(t *testing.T) {
-	for _, format := range []string{"paper", "other", "unknown", "fetch error"} {
-		t.Run(format, func(t *testing.T) {
+	for _, scenario := range []struct {
+		format       string
+		unclassified bool
+	}{
+		{"paper", false}, {"other", false}, {"unknown", false}, {"fetch error", false},
+		{"paper", true}, {"other", true}, {"unknown", true}, {"fetch error", true},
+	} {
+		format := scenario.format
+		name := format
+		if scenario.unclassified {
+			name += " with unclassified link"
+		}
+		t.Run(name, func(t *testing.T) {
 			store, keys := checkFixtures()
 			const asin = "B0GT2KKGD7"
-			store.Seed(keys.Paper, `[{"ASIN":"B0GT2KKGD7","ReleaseDate":"2026-12-18T00:00:00Z","CurrentPrice":814}]`)
+			paperJSON := `[{"ASIN":"B0GT2KKGD7","ReleaseDate":"2026-12-18T00:00:00Z","CurrentPrice":814}]`
+			if scenario.unclassified {
+				paperJSON = `[{"ASIN":"B0GT2KKGD7","CurrentPrice":814}]`
+			}
+			store.Seed(keys.Paper, paperJSON)
 			hit := sampleKindleHit()
 			paper := amazon.Product{Edition: amazon.Edition{ASIN: asin, Format: "paper"}, Editions: []amazon.Edition{hit.Edition}}
+			alternative := amazon.Edition{ASIN: "B0HH8R286V", Format: "kindle"}
+			if scenario.unclassified {
+				paper.Editions = []amazon.Edition{alternative}
+				paper.UnclassifiedEditions = []string{hit.ASIN}
+			}
 			catalog := testCatalog{products: map[string]amazon.Product{asin: paper}}
+			if scenario.unclassified {
+				catalog.products[alternative.ASIN] = amazon.Product{
+					Edition: alternative, ReleaseDate: hit.ReleaseDate, PriceYen: hit.PriceYen,
+				}
+			}
 			if format != "fetch error" {
 				catalog.products[hit.ASIN] = amazon.Product{Edition: amazon.Edition{ASIN: hit.ASIN, Format: format}}
 			}
 			runner, out := testRunner(store, keys, catalog)
+			var lookups []string
+			runner.catalog = catalogBeforeProduct{testCatalog: catalog, before: func(id string) { lookups = append(lookups, id) }}
 			source, exists, err := runner.paper.Record(t.Context(), asin)
 			if err != nil || !exists {
 				t.Fatalf("paper exists=%v error=%v", exists, err)
 			}
-			matched := book.KindleBook{ASIN: hit.ASIN, ReleaseDate: source.Book.ReleaseDate}
+			date, err := time.Parse(time.DateOnly, hit.ReleaseDate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			matched := book.KindleBook{ASIN: hit.ASIN, ReleaseDate: date}
 			if err := runner.rememberPaperMatch(source, nil, matched); err != nil {
 				t.Fatal(err)
 			}
 			if err := runner.Run(t.Context(), PaperToKindle); err == nil {
 				t.Fatal("missing Kindle edition was not reported")
+			}
+			wantLookups := []string{asin, hit.ASIN}
+			if scenario.unclassified {
+				wantLookups = append(wantLookups, alternative.ASIN)
+			}
+			if !slices.Equal(lookups, wantLookups) {
+				t.Fatalf("edition was not checked: %v", lookups)
 			}
 			invalid := format == "paper" || format == "other"
 			if _, found := runner.journal.state.PaperMatches[asin]; found == invalid {

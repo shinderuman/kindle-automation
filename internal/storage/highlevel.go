@@ -265,6 +265,19 @@ type AuthorRelease struct {
 
 type AuthorReleaseWrite struct {
 	Before, After string
+	OriginalRows  []authorReleaseOrigin `json:",omitempty"`
+}
+
+type authorReleaseOrigin struct {
+	Record AuthorRecord
+	Owned  bool
+}
+
+type authorReleaseRow struct {
+	record  AuthorRecord
+	before  string
+	origins []authorReleaseOrigin
+	noMerge bool
 }
 
 func NewAuthorFileStore(store ObjectStore, key string) *AuthorFileStore {
@@ -297,60 +310,193 @@ func (s *AuthorFileStore) ApplyLatestRelease(ctx context.Context, authorName str
 }
 
 func (s *AuthorFileStore) ApplyLatestReleaseWithHistory(ctx context.Context, authorName string, release AuthorRelease,
-	history []AuthorReleaseWrite, recordWrites func([]AuthorReleaseWrite) error) (bool, bool, error) {
+	history []AuthorReleaseWrite, recordWrites func([]AuthorReleaseWrite) (func() error, error)) (bool, bool, error) {
 	var changed bool
 	var exists bool
 	var writes []AuthorReleaseWrite
 	err := mutateAuthors(ctx, s.store, s.key, defaultMergeRetries, func(records []AuthorRecord) ([]AuthorRecord, error) {
 		changed, exists = false, false
 		writes = nil
-		for i, r := range records {
+		rows := make([]authorReleaseRow, 0, len(records))
+		for _, r := range records {
 			if r.Author.Name != authorName {
+				rows = append(rows, authorReleaseRow{record: r})
 				continue
 			}
 			exists = true
-			update := release.Date.After(r.Author.LatestReleaseDate)
-			var before string
-			if recordWrites != nil {
-				var err error
-				before, err = authorRecordDigest(r)
-				if err != nil {
-					return nil, err
-				}
-				if len(history) > 0 {
-					previouslyWritten := slices.ContainsFunc(history, func(write AuthorReleaseWrite) bool { return write.After == before })
-					unchanged := slices.ContainsFunc(history, func(write AuthorReleaseWrite) bool { return write.Before == before })
-					differs := !release.Date.Equal(r.Author.LatestReleaseDate) || release.Title != r.Author.LatestReleaseTitle ||
-						release.URL != r.Author.LatestReleaseURL
-					update = (previouslyWritten && differs) || (unchanged && update)
-				}
+			next, updated, err := planAuthorRelease(r, release, history, recordWrites != nil)
+			if err != nil {
+				return nil, err
 			}
-			if update {
-				records[i].Author.LatestReleaseDate = release.Date
-				records[i].Author.LatestReleaseTitle = release.Title
-				records[i].Author.LatestReleaseURL = release.URL
-				if records[i].Extra["LatestReleaseDate"] != nil {
-					records[i].Extra = maps.Clone(records[i].Extra)
-					delete(records[i].Extra, "LatestReleaseDate")
+			changed = changed || updated
+			rows = append(rows, next...)
+		}
+		updated := make([]AuthorRecord, len(rows))
+		for i, row := range rows {
+			updated[i] = row.record
+		}
+		groups := groupAuthorRecords(updated, func(index int) bool { return rows[index].noMerge })
+		for _, group := range groups {
+			if recordWrites == nil {
+				break
+			}
+			origins, before := authorReleaseGroupHistory(group, rows)
+			if len(before) == 0 {
+				continue
+			}
+			after, err := authorRecordDigest(group.record)
+			if err != nil {
+				return nil, err
+			}
+			for _, digest := range before {
+				if digest != after {
+					writes = append(writes, AuthorReleaseWrite{Before: digest, After: after, OriginalRows: origins})
 				}
-				if recordWrites != nil {
-					after, err := authorRecordDigest(records[i])
-					if err != nil {
-						return nil, err
-					}
-					writes = append(writes, AuthorReleaseWrite{Before: before, After: after})
-				}
-				changed = true
 			}
 		}
-		return sortAuthorRecords(records), nil
-	}, func() error {
+		return authorGroupRecords(groups), nil
+	}, func() (func() error, error) {
 		if recordWrites != nil && len(writes) > 0 {
 			return recordWrites(writes)
 		}
-		return nil
+		return nil, nil
 	})
 	return changed, exists, err
+}
+
+func planAuthorRelease(record AuthorRecord, release AuthorRelease, history []AuthorReleaseWrite, track bool) ([]authorReleaseRow, bool, error) {
+	row := authorReleaseRow{record: record, origins: []authorReleaseOrigin{{Record: record}}}
+	update := release.Date.After(record.Author.LatestReleaseDate)
+	if track {
+		digest, err := authorRecordDigest(record)
+		if err != nil {
+			return nil, false, err
+		}
+		if previous, found := matchingAuthorWrite(history, digest); found {
+			row.before = digest
+			row.origins = previous.OriginalRows
+			row.noMerge = len(previous.OriginalRows) == 0
+			if release.Date.Equal(record.Author.LatestReleaseDate) && release.Title == record.Author.LatestReleaseTitle &&
+				release.URL == record.Author.LatestReleaseURL {
+				return []authorReleaseRow{row}, false, nil
+			}
+			if row.noMerge {
+				row.record = authorWithRelease(record, release)
+				return []authorReleaseRow{row}, true, nil
+			}
+			rows := make([]authorReleaseRow, 0, len(previous.OriginalRows))
+			for _, origin := range previous.OriginalRows {
+				next := authorReleaseRow{record: origin.Record, origins: []authorReleaseOrigin{origin}}
+				if origin.Owned {
+					next.record = authorWithRelease(origin.Record, release)
+					next.before = digest
+				}
+				rows = append(rows, next)
+			}
+			return rows, true, nil
+		}
+		update = update && (len(history) == 0 || slices.ContainsFunc(history, func(write AuthorReleaseWrite) bool {
+			return write.Before == digest
+		}))
+		if update {
+			row.before = digest
+			row.origins[0].Owned = true
+		}
+	}
+	if update {
+		row.record = authorWithRelease(record, release)
+	}
+	return []authorReleaseRow{row}, update, nil
+}
+
+func authorWithRelease(record AuthorRecord, release AuthorRelease) AuthorRecord {
+	record.Author.LatestReleaseDate = release.Date
+	record.Author.LatestReleaseTitle = release.Title
+	record.Author.LatestReleaseURL = release.URL
+	if record.Extra["LatestReleaseDate"] != nil {
+		record.Extra = maps.Clone(record.Extra)
+		delete(record.Extra, "LatestReleaseDate")
+	}
+	return record
+}
+
+func authorReleaseGroupHistory(group authorRecordGroup, rows []authorReleaseRow) ([]authorReleaseOrigin, []string) {
+	var origins []authorReleaseOrigin
+	var before []string
+	canRestore := true
+	for _, index := range group.sources {
+		row := rows[index]
+		if row.before != "" && !slices.Contains(before, row.before) {
+			before = append(before, row.before)
+		}
+		if len(row.origins) == 0 {
+			canRestore = false
+		} else {
+			origins = append(origins, row.origins...)
+		}
+	}
+	if !canRestore {
+		origins = nil
+	}
+	return origins, before
+}
+
+func matchingAuthorWrite(history []AuthorReleaseWrite, digest string) (AuthorReleaseWrite, bool) {
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].After == digest {
+			return history[i], true
+		}
+	}
+	return AuthorReleaseWrite{}, false
+}
+
+func (s *AuthorFileStore) RestoreLatestRelease(ctx context.Context, author string, history []AuthorReleaseWrite) error {
+	return mutateAuthors(ctx, s.store, s.key, defaultMergeRetries, func(records []AuthorRecord) ([]AuthorRecord, error) {
+		restored := false
+		next := make([]AuthorRecord, 0, len(records))
+		for _, record := range records {
+			if record.Author.Name != author {
+				next = append(next, record)
+				continue
+			}
+			rows, changed, err := restoreAuthorRecord(record, history, make(map[string]bool))
+			if err != nil {
+				return nil, err
+			}
+			next = append(next, rows...)
+			restored = restored || changed
+		}
+		if !restored {
+			return nil, nil
+		}
+		return authorGroupRecords(groupAuthorRecords(next, nil)), nil
+	}, nil)
+}
+
+func restoreAuthorRecord(record AuthorRecord, history []AuthorReleaseWrite, visited map[string]bool) ([]AuthorRecord, bool, error) {
+	digest, err := authorRecordDigest(record)
+	if err != nil {
+		return nil, false, err
+	}
+	previous, found := matchingAuthorWrite(history, digest)
+	if !found || len(previous.OriginalRows) == 0 || visited[digest] {
+		return []AuthorRecord{record}, false, nil
+	}
+	visited[digest] = true
+	defer delete(visited, digest)
+	var rows []AuthorRecord
+	for _, origin := range previous.OriginalRows {
+		if !origin.Owned {
+			rows = append(rows, origin.Record)
+			continue
+		}
+		restored, _, err := restoreAuthorRecord(origin.Record, history, visited)
+		if err != nil {
+			return nil, false, err
+		}
+		rows = append(rows, restored...)
+	}
+	return rows, true, nil
 }
 
 func authorRecordDigest(record AuthorRecord) (string, error) {
@@ -400,7 +546,7 @@ func (q *KnownStateQuerier) KnownState(ctx context.Context, kindleASIN, paperASI
 }
 
 func mutateAuthors(ctx context.Context, store ObjectStore, key string, maxRetry int, mutate func([]AuthorRecord) ([]AuthorRecord, error),
-	beforeWrite func() error) error {
+	beforeWrite func() (func() error, error)) error {
 	var lastErr error
 	for attempt := 0; attempt <= maxRetry; attempt++ {
 		obj, err := store.Get(ctx, key)
@@ -415,6 +561,9 @@ func mutateAuthors(ctx context.Context, store ObjectStore, key string, maxRetry 
 		if err != nil {
 			return err
 		}
+		if next == nil {
+			return nil
+		}
 		body, err := EncodeAuthors(next)
 		if err != nil {
 			return fmt.Errorf("encode %s: %w", key, err)
@@ -422,10 +571,19 @@ func mutateAuthors(ctx context.Context, store ObjectStore, key string, maxRetry 
 		if bytes.Equal(body, obj.Body) {
 			return nil
 		}
-		if err := beforeWrite(); err != nil {
-			return err
+		var rejectWrite func() error
+		if beforeWrite != nil {
+			rejectWrite, err = beforeWrite()
+			if err != nil {
+				return err
+			}
 		}
 		if err := store.Put(ctx, key, body, PutOptions{IfMatch: obj.ETag}); err != nil {
+			if rejectWrite != nil && (errors.Is(err, ErrPreconditionFailed) || errors.Is(err, ErrWriteRejected)) {
+				if receiptErr := rejectWrite(); receiptErr != nil {
+					return errors.Join(err, receiptErr)
+				}
+			}
 			if errors.Is(err, ErrPreconditionFailed) && attempt < maxRetry {
 				lastErr = err
 				continue
@@ -449,15 +607,21 @@ func bookExists(ctx context.Context, store ObjectStore, key, asin string) (bool,
 	return findBookIndex(records, asin) != -1, nil
 }
 
-func sortAuthorRecords(records []AuthorRecord) []AuthorRecord {
+type authorRecordGroup struct {
+	record  AuthorRecord
+	sources []int
+}
+
+func groupAuthorRecords(records []AuthorRecord, noMerge func(int) bool) []authorRecordGroup {
 	byName := make(map[string][]int, len(records))
-	out := make([]AuthorRecord, 0, len(records))
-	for _, r := range records {
-		if r.Author.Name != "" {
+	out := make([]authorRecordGroup, 0, len(records))
+	for index, r := range records {
+		if r.Author.Name != "" && (noMerge == nil || !noMerge(index)) {
 			group := byName[r.Author.Name]
 			merged := false
 			for _, i := range group {
-				if mergeAuthorRecord(&out[i], r) {
+				if mergeAuthorRecord(&out[i].record, r) {
+					out[i].sources = append(out[i].sources, index)
 					merged = true
 					break
 				}
@@ -467,10 +631,18 @@ func sortAuthorRecords(records []AuthorRecord) []AuthorRecord {
 			}
 			byName[r.Author.Name] = append(group, len(out))
 		}
-		out = append(out, r)
+		out = append(out, authorRecordGroup{record: r, sources: []int{index}})
 	}
-	sort.SliceStable(out, func(i, j int) bool { return book.AuthorBefore(out[i].Author, out[j].Author) })
+	sort.SliceStable(out, func(i, j int) bool { return book.AuthorBefore(out[i].record.Author, out[j].record.Author) })
 	return out
+}
+
+func authorGroupRecords(groups []authorRecordGroup) []AuthorRecord {
+	records := make([]AuthorRecord, len(groups))
+	for i, group := range groups {
+		records[i] = group.record
+	}
+	return records
 }
 
 func mergeAuthorRecord(first *AuthorRecord, next AuthorRecord) bool {
@@ -484,10 +656,12 @@ func mergeAuthorRecord(first *AuthorRecord, next AuthorRecord) bool {
 			return false
 		}
 	}
+	extra := maps.Clone(first.Extra)
 	for key, value := range next.Extra {
-		if _, present := first.Extra[key]; !present {
-			first.Extra = withExtra(first.Extra, key, value)
+		if _, present := extra[key]; !present {
+			extra = withExtra(extra, key, value)
 		}
 	}
+	first.Extra = extra
 	return true
 }

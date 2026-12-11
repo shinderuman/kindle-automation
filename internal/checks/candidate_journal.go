@@ -36,10 +36,11 @@ const requestAborted = "request-abort\n"
 const requestIDPrefix = "request-id "
 
 type candidateState struct {
-	Seen          map[string]bool
-	Pending       map[string]candidateWork
-	PaperMatches  map[string]paperMatch    `json:",omitempty"`
-	AuthorUpdates map[string]candidateWork `json:",omitempty"`
+	Seen                 map[string]bool
+	Pending              map[string]candidateWork
+	PaperMatches         map[string]paperMatch                              `json:",omitempty"`
+	AuthorUpdates        map[string]candidateWork                           `json:",omitempty"`
+	RejectedContributors map[string]map[string][]storage.AuthorReleaseWrite `json:",omitempty"`
 }
 
 type paperMatch struct {
@@ -157,12 +158,14 @@ func (j *CandidateJournal) update(change func(*candidateState)) error {
 func (j *CandidateJournal) updateState(change func(*candidateState)) error {
 	state := candidateState{
 		Seen: make(map[string]bool), Pending: make(map[string]candidateWork), PaperMatches: make(map[string]paperMatch),
-		AuthorUpdates: make(map[string]candidateWork),
+		AuthorUpdates:        make(map[string]candidateWork),
+		RejectedContributors: make(map[string]map[string][]storage.AuthorReleaseWrite),
 	}
 	maps.Copy(state.Seen, j.state.Seen)
 	maps.Copy(state.Pending, j.state.Pending)
 	maps.Copy(state.PaperMatches, j.state.PaperMatches)
 	maps.Copy(state.AuthorUpdates, j.state.AuthorUpdates)
+	maps.Copy(state.RejectedContributors, j.state.RejectedContributors)
 	change(&state)
 	if j.path != "" {
 		replaced, err := j.write(j.path, state)

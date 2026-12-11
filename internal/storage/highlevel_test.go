@@ -291,6 +291,87 @@ func TestAuthorFileStore_UpdateLatestRelease(t *testing.T) {
 	}
 }
 
+func TestAuthorReleaseHistoryHandlesUnchangedAndLegacyRowsDuringMerge(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "unchanged release"
+		if legacy {
+			mode = "legacy history"
+		}
+		t.Run(mode, func(t *testing.T) {
+			store := NewMemStore()
+			const key = "authors"
+			store.Seed(key, `[{"Name":"作者","LatestReleaseDate":"2026-12-01","LatestReleaseTitle":"旧作","Custom":"owned"}]`)
+			authors := NewAuthorFileStore(store, key)
+			original := AuthorRelease{Date: time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC), Title: "初回",
+				URL: "https://www.amazon.co.jp/dp/B0HN1P7RV5"}
+			var history []AuthorReleaseWrite
+			apply := func(release AuthorRelease) {
+				t.Helper()
+				if _, _, err := authors.ApplyLatestReleaseWithHistory(t.Context(), "作者", release, history,
+					func(writes []AuthorReleaseWrite) (func() error, error) {
+						history = append(history, writes...)
+						return nil, nil
+					}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rows := func() []AuthorRecord {
+				t.Helper()
+				obj, err := store.Get(t.Context(), key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				records, err := DecodeAuthors(obj.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return records
+			}
+			apply(original)
+			manual := original
+			if legacy {
+				history[0].OriginalRows = nil
+				manual.Date = time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+				manual.Title = "前倒し"
+			}
+			other, err := DecodeAuthors([]byte(`[{"Name":"作者","Memo":"manual"}]`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := EncodeAuthors(append(rows(), authorWithRelease(other[0], manual)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.Seed(key, string(body))
+			apply(manual)
+			if legacy {
+				corrected := manual
+				corrected.Title = "題名訂正"
+				apply(corrected)
+			} else {
+				if len(rows()) != 1 {
+					t.Fatal("same-release rows were not normalized")
+				}
+				if err := authors.RestoreLatestRelease(t.Context(), "作者", history); err != nil {
+					t.Fatal(err)
+				}
+			}
+			current := rows()
+			want := "旧作"
+			if legacy {
+				want = "題名訂正"
+			}
+			if len(current) != 2 || !slices.ContainsFunc(current, func(record AuthorRecord) bool {
+				return string(record.Extra["Custom"]) == `"owned"` && record.Author.LatestReleaseTitle == want
+			}) || !slices.ContainsFunc(current, func(record AuthorRecord) bool {
+				return string(record.Extra["Memo"]) == `"manual"` && record.Author.LatestReleaseTitle == manual.Title
+			}) {
+				t.Fatalf("author rows=%+v", current)
+			}
+		})
+	}
+}
+
 func TestAuthorFileStoreReplacesInvalidDateWhenUpdatingLatestRelease(t *testing.T) {
 	store := NewMemStore()
 	store.Seed("authors", `[{"Name":"海李","LatestReleaseDate":"bad-date","LatestReleaseTitle":"旧作","Custom":true}]`)

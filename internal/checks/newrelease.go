@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,7 +22,26 @@ var (
 	authorRole = regexp.MustCompile(`[（(][^)）]*[)）]`)
 )
 
-func (r *Runner) checkAuthor(ctx context.Context, author string, trackedAuthors []string, excludedProducts map[string]bool) error {
+type newReleaseRun struct {
+	excluded     map[string]bool
+	handled      map[[2]string]bool
+	contributors map[string][]string
+}
+
+func newReleaseChecks() *newReleaseRun {
+	return &newReleaseRun{
+		excluded: make(map[string]bool), handled: make(map[[2]string]bool),
+		contributors: make(map[string][]string),
+	}
+}
+
+func (run *newReleaseRun) handledAuthors(asin string, authors []string) {
+	for _, author := range authors {
+		run.handled[[2]string{asin, author}] = true
+	}
+}
+
+func (r *Runner) checkAuthor(ctx context.Context, author string, trackedAuthors []string, run *newReleaseRun) error {
 	var failures []error
 	completed := make(map[string]bool)
 	for _, scope := range []string{"kindle", "books"} {
@@ -36,14 +57,14 @@ func (r *Runner) checkAuthor(ctx context.Context, author string, trackedAuthors 
 			if ctx.Err() != nil {
 				return errors.Join(append(failures, ctx.Err())...)
 			}
-			if scope == "kindle" && hit.Position > 10 || completed[hit.ASIN] || excludedProducts[hit.ASIN] {
+			if scope == "kindle" && hit.Position > 10 || completed[hit.ASIN] || run.excluded[hit.ASIN] {
 				continue
 			}
 			if !hit.LinkedEdition && (r.excludesTitle(hit.Title) || len(hit.Authors) > 0 && !authorMatches(author, hit.Authors)) &&
 				!r.hasConfirmedContributor(hit.ASIN, author) {
 				continue
 			}
-			confirmed, err := r.checkReleaseCandidate(ctx, author, trackedAuthors, hit, excludedProducts)
+			confirmed, err := r.checkReleaseCandidate(ctx, author, trackedAuthors, hit, run)
 			if err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", hit.ASIN, err))
 				if amazon.AccessRestricted(err) {
@@ -63,7 +84,7 @@ func (r *Runner) hasConfirmedContributor(asin, author string) bool {
 		authorMatches(author, pending.AuthorRelease.Contributors)
 }
 
-func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, trackedAuthors []string, hit amazon.SearchHit, excludedProducts map[string]bool) (bool, error) {
+func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, trackedAuthors []string, hit amazon.SearchHit, run *newReleaseRun) (bool, error) {
 	if hit.Format == "paper" && !hit.LinkedEdition {
 		exists, err := r.paper.Exists(ctx, hit.ASIN)
 		if err != nil || exists {
@@ -76,12 +97,13 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 	}
 	needsProduct := hit.LinkedEdition || hit.Format != "kindle" || hit.ReleaseDate == "" || hit.PriceYen == nil || len(hit.Authors) == 0
 	existing, hasPending := r.journal.state.Pending[hit.ASIN]
-	if hasPending && existing.needsAuthorProduct() {
+	reverifyAuthor := r.rejectedContributor(hit.ASIN, author)
+	if reverifyAuthor || (hasPending && existing.needsAuthorProduct()) {
 		needsProduct = true
 	}
 	var verified *candidateAuthorRelease
 	fetchedProduct := false
-	if !hit.LinkedEdition && hit.Format == "kindle" && hit.PriceYen != nil && r.hasConfirmedContributor(hit.ASIN, author) {
+	if !reverifyAuthor && !hit.LinkedEdition && hit.Format == "kindle" && hit.PriceYen != nil && r.hasConfirmedContributor(hit.ASIN, author) {
 		verified = existing.AuthorRelease
 		candidate.Title, candidate.Authors = verified.Title, verified.Contributors
 		candidate.ReleaseDate = verified.Date.In(jst).Format(time.DateOnly)
@@ -93,9 +115,15 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 		}
 		fetchedProduct = true
 	}
+	if candidate.Format == "kindle" && fetchedProduct && len(candidate.Authors) > 0 {
+		run.contributors[hit.ASIN] = candidate.Authors
+		if err := r.reconcileCandidateAuthors(ctx, hit.ASIN, author, existing, candidate.Authors); err != nil {
+			return false, err
+		}
+	}
 	if r.excludesTitle(candidate.Title) {
 		if fetchedProduct && candidate.Format == "kindle" && candidate.Title != "" {
-			excludedProducts[hit.ASIN] = true
+			run.excluded[hit.ASIN] = true
 			if existing.canRefreshUpcoming() {
 				return true, r.finishStaleCandidate(ctx, existing)
 			}
@@ -103,7 +131,18 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 		return fetchedProduct, nil
 	}
 	if !authorMatches(author, candidate.Authors) {
-		return fetchedProduct, nil
+		if !fetchedProduct || candidate.Format != "kindle" || !existing.canRefreshUpcoming() || len(candidate.Authors) == 0 {
+			return fetchedProduct, nil
+		}
+		index := slices.IndexFunc(trackedAuthors, func(name string) bool { return authorMatches(name, candidate.Authors) })
+		if index < 0 {
+			return true, r.finishStaleCandidate(ctx, existing)
+		}
+		author = trackedAuthors[index]
+	}
+	if contributors, verified := run.contributors[hit.ASIN]; candidate.Format == "kindle" && verified &&
+		!authorMatches(author, contributors) {
+		return false, nil
 	}
 	if candidate.Format != "paper" && candidate.Format != "kindle" {
 		return fetchedProduct, nil
@@ -144,12 +183,12 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 		pending.AuthorRelease = productAuthorRelease(record, candidate.Authors, candidate.PriceYen)
 	}
 	for _, other := range trackedAuthors {
-		if other != author && authorMatches(other, candidate.Authors) {
+		if other != author && authorMatches(other, candidate.Authors) && !r.rejectedContributor(record.ASIN, other) {
 			pending.Coauthors = append(pending.Coauthors, other)
 		}
 	}
 	if _, exists := r.journal.state.Pending[record.ASIN]; exists {
-		return !priceTooLow, r.startCandidate(ctx, pending, excludedProducts, fetchedProduct)
+		return !priceTooLow && (fetchedProduct || !existing.canRefreshUpcoming()), r.startCandidate(ctx, pending, run, fetchedProduct)
 	}
 	wasNotified, err := r.notified.ApplyRetentionAndExists(ctx, record.ASIN, now)
 	if err != nil {
@@ -161,7 +200,17 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 		}
 	}
 	if wasNotified || r.journal.state.Seen[record.ASIN] || !releaseDayJST(date).After(now) {
+		contributors, verified := run.contributors[record.ASIN]
+		pending.setAuthors(slices.DeleteFunc(pending.authors(), func(name string) bool {
+			return run.handled[[2]string{record.ASIN, name}] || (verified && !authorMatches(name, contributors))
+		}))
+		if pending.Author == "" {
+			return fetchedProduct, nil
+		}
 		_, err := r.applyCandidateAuthors(ctx, &pending)
+		if err == nil {
+			run.handledAuthors(record.ASIN, pending.authors())
+		}
 		return true, err
 	}
 	exists, err := r.upcoming.Exists(ctx, record.ASIN)
@@ -169,7 +218,11 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 		return false, err
 	}
 	pending.UpcomingSaved, pending.Notify = exists, !exists
-	return true, r.startCandidate(ctx, pending, excludedProducts, fetchedProduct)
+	return true, r.startCandidate(ctx, pending, run, fetchedProduct)
+}
+
+func (r *Runner) rejectedContributor(asin, author string) bool {
+	return authorMatches(author, slices.Collect(maps.Keys(r.journal.state.RejectedContributors[asin])))
 }
 
 func releaseDayJST(date time.Time) time.Time {

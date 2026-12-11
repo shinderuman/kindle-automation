@@ -128,6 +128,19 @@ func TestPaperISBNAndEditionAreIndependentOfASIN(t *testing.T) {
 	}
 }
 
+func TestProductRetainsASINOfUnclassifiedEditionLink(t *testing.T) {
+	const page = `<link rel="canonical" href="/dp/B0GT2KKGD7">
+<h1 id="productTitle">作品</h1><div id="bylineInfo">形式: コミック</div>
+<div id="tmmSwatches"><div class="swatchElement">
+<a class="a-button-text" href="/dp/B0HH8R286V"><span class="slot-title">Digital edition</span></a>
+</div></div>`
+	product, err := serve(200, "", page).Product(t.Context(), "B0GT2KKGD7")
+	if err != nil || product.Format != "paper" || len(product.Editions) != 0 ||
+		!slices.Equal(product.UnclassifiedEditions, []string{"B0HH8R286V"}) {
+		t.Fatalf("product=%+v error=%v", product, err)
+	}
+}
+
 func TestSearchKeepsMixedEditionsAndParsesFutureKindlePrice(t *testing.T) {
 	const page = `<div class="s-main-slot"><div data-component-type="s-search-result" data-asin="B0HH8R286V">
 <div data-cy="title-recipe"><h2>作品</h2><div class="a-row"><a class="a-size-base">篠浦 知螺</a></div>

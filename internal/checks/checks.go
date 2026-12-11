@@ -139,7 +139,10 @@ func Enabled(settings config.CheckerConfigs, kind Kind) bool {
 func (r *Runner) Run(ctx context.Context, kind Kind) error {
 	var failures []error
 	var resumedPaper map[string]bool
-	excludedProducts := make(map[string]bool)
+	var releaseRun *newReleaseRun
+	if kind == NewRelease {
+		releaseRun = newReleaseChecks()
+	}
 	if r.journal != nil {
 		unlock, err := r.journal.lock(ctx)
 		if err != nil {
@@ -157,7 +160,7 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 		if err := r.rememberNotified(ctx); err != nil {
 			return err
 		}
-		resumedPaper, failures = r.resumeCandidates(ctx, kind, excludedProducts)
+		resumedPaper, failures = r.resumeCandidates(ctx, kind, releaseRun)
 		if err := errors.Join(failures...); amazon.AccessRestricted(err) {
 			return err
 		}
@@ -183,7 +186,7 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 			list = append(list, author.Name)
 		}
 		check = func(ctx context.Context, author string) error {
-			return r.checkAuthor(ctx, author, list, excludedProducts)
+			return r.checkAuthor(ctx, author, list, releaseRun)
 		}
 	case PaperToKindle:
 		targets, err := r.paperQueue(ctx)
