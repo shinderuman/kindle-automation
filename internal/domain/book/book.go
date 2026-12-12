@@ -2,9 +2,13 @@ package book
 
 import (
 	"net/url"
+	"regexp"
 	"sort"
+	"strings"
 	"time"
 )
+
+var amazonBookPath = regexp.MustCompile(`/(?:dp|gp/product|kindle-dbs/product)/([A-Z0-9]{10})(?:/|$)`)
 
 type Price struct {
 	yen   float64
@@ -131,4 +135,19 @@ func CleanURL(raw string) string {
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
 	return parsed.String()
+}
+
+func AmazonBookASIN(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.IsAbs() && parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return ""
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if parsed.Host != "" && host != "amazon.co.jp" && !strings.HasSuffix(host, ".amazon.co.jp") {
+		return ""
+	}
+	if match := amazonBookPath.FindStringSubmatch(parsed.Path); match != nil {
+		return match[1]
+	}
+	return ""
 }

@@ -292,11 +292,8 @@ func TestAuthorFileStore_UpdateLatestRelease(t *testing.T) {
 }
 
 func TestAuthorReleaseHistoryHandlesUnchangedAndLegacyRowsDuringMerge(t *testing.T) {
-	for _, legacy := range []bool{false, true} {
-		mode := "unchanged release"
-		if legacy {
-			mode = "legacy history"
-		}
+	for _, mode := range []string{"unchanged release", "unchanged digest", "legacy history"} {
+		legacy := mode == "legacy history"
 		t.Run(mode, func(t *testing.T) {
 			store := NewMemStore()
 			const key = "authors"
@@ -307,8 +304,8 @@ func TestAuthorReleaseHistoryHandlesUnchangedAndLegacyRowsDuringMerge(t *testing
 			var history []AuthorReleaseWrite
 			apply := func(release AuthorRelease) {
 				t.Helper()
-				if _, _, err := authors.ApplyLatestReleaseWithHistory(t.Context(), "作者", release, history,
-					func(writes []AuthorReleaseWrite) (func() error, error) {
+				if _, _, err := authors.ApplyLatestReleaseWithHistory(t.Context(), "作者", release, history, nil,
+					func(writes []AuthorReleaseWrite) (func(error) error, error) {
 						history = append(history, writes...)
 						return nil, nil
 					}); err != nil {
@@ -334,7 +331,11 @@ func TestAuthorReleaseHistoryHandlesUnchangedAndLegacyRowsDuringMerge(t *testing
 				manual.Date = time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
 				manual.Title = "前倒し"
 			}
-			other, err := DecodeAuthors([]byte(`[{"Name":"作者","Memo":"manual"}]`))
+			manualRow := `[{"Name":"作者","Memo":"manual"}]`
+			if mode == "unchanged digest" {
+				manualRow = `[{"Name":"作者"}]`
+			}
+			other, err := DecodeAuthors([]byte(manualRow))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -344,7 +345,10 @@ func TestAuthorReleaseHistoryHandlesUnchangedAndLegacyRowsDuringMerge(t *testing
 			}
 			store.Seed(key, string(body))
 			apply(manual)
-			if legacy {
+			if legacy || mode == "unchanged digest" {
+				if !legacy && len(rows()) != 1 {
+					t.Fatal("same-digest rows were not normalized")
+				}
 				corrected := manual
 				corrected.Title = "題名訂正"
 				apply(corrected)
@@ -358,15 +362,98 @@ func TestAuthorReleaseHistoryHandlesUnchangedAndLegacyRowsDuringMerge(t *testing
 			}
 			current := rows()
 			want := "旧作"
-			if legacy {
+			if legacy || mode == "unchanged digest" {
 				want = "題名訂正"
 			}
 			if len(current) != 2 || !slices.ContainsFunc(current, func(record AuthorRecord) bool {
 				return string(record.Extra["Custom"]) == `"owned"` && record.Author.LatestReleaseTitle == want
 			}) || !slices.ContainsFunc(current, func(record AuthorRecord) bool {
-				return string(record.Extra["Memo"]) == `"manual"` && record.Author.LatestReleaseTitle == manual.Title
+				return record.Extra["Custom"] == nil && record.Author.LatestReleaseTitle == manual.Title
 			}) {
 				t.Fatalf("author rows=%+v", current)
+			}
+		})
+	}
+}
+
+func TestAuthorRestoreLeavesOtherAuthorsRowsSeparate(t *testing.T) {
+	store := NewMemStore()
+	const key = "authors"
+	store.Seed(key, `[
+		{"Name":"A","LatestReleaseDate":"2026-12-01","LatestReleaseTitle":"前の本"},
+		{"Name":"B","LatestReleaseDate":"2026-12-25","LatestReleaseTitle":"別の本","Custom":"owned"},
+		{"Name":"B","LatestReleaseDate":"2026-12-25","LatestReleaseTitle":"別の本","Memo":"manual"}
+	]`)
+	authors := NewAuthorFileStore(store, key)
+	var history []AuthorReleaseWrite
+	if _, _, err := authors.ApplyLatestReleaseWithHistory(t.Context(), "A",
+		AuthorRelease{Date: futureRelease, Title: "候補"}, nil, nil, func(writes []AuthorReleaseWrite) (func(error) error, error) {
+			history = append(history, writes...)
+			return nil, nil
+		}); err != nil {
+		t.Fatal(err)
+	}
+	if err := authors.RestoreLatestRelease(t.Context(), "A", history); err != nil {
+		t.Fatal(err)
+	}
+	body, err := store.Get(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := DecodeAuthors(body.Body)
+	if err != nil || len(rows) != 3 || rows[2].Author.LatestReleaseTitle != "前の本" ||
+		rows[0].Extra["Custom"] == nil || rows[0].Extra["Memo"] != nil || rows[1].Extra["Memo"] == nil ||
+		rows[1].Extra["Custom"] != nil {
+		t.Fatalf("author rows=%s error=%v", body.Body, err)
+	}
+}
+
+func TestAuthorRestoreKeepsAnExactManualCopy(t *testing.T) {
+	for _, normalized := range []bool{false, true} {
+		mode := "without normalization"
+		if normalized {
+			mode = "after normalization"
+		}
+		t.Run(mode, func(t *testing.T) {
+			store := NewMemStore()
+			const key = "authors"
+			store.Seed(key, `[{"Name":"作者","LatestReleaseDate":"2026-12-01","LatestReleaseTitle":"旧作","Custom":"keep"}]`)
+			authors := NewAuthorFileStore(store, key)
+			release := AuthorRelease{Date: futureRelease, Title: "候補", URL: "https://www.amazon.co.jp/dp/B0HN1P7RV5"}
+			var history []AuthorReleaseWrite
+			apply := func() {
+				t.Helper()
+				if _, _, err := authors.ApplyLatestReleaseWithHistory(t.Context(), "作者", release, history, nil,
+					func(writes []AuthorReleaseWrite) (func(error) error, error) {
+						history = append(history, writes...)
+						return nil, nil
+					}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			apply()
+			copySource, err := store.Get(t.Context(), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records, err := DecodeAuthors(copySource.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := EncodeAuthors(append(records, records[0]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.Seed(key, string(body))
+			if normalized {
+				apply()
+			}
+			if err := authors.RestoreLatestRelease(t.Context(), "作者", history); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := authors.Authors(t.Context())
+			if err != nil || len(rows) != 2 || rows[0].LatestReleaseTitle != release.Title || rows[1].LatestReleaseTitle != "旧作" {
+				t.Fatalf("author rows=%+v error=%v", rows, err)
 			}
 		})
 	}
@@ -451,10 +538,10 @@ func TestUnrelatedAuthorUpdatePreservesDuplicateManualFields(t *testing.T) {
 		additional          string
 		want                []string
 	}{
-		{"different fields merge", `{"Name":"A","URL":"u"}`, `{"Name":"A","URL":"u","Memo":"manual"}`, "", []string{`"manual"`}},
+		{"compatible rows survive", `{"Name":"A","URL":"u"}`, `{"Name":"A","URL":"u","Memo":"manual"}`, "", []string{"", `"manual"`}},
 		{"conflicting memos survive", `{"Name":"A","URL":"u","Memo":"first"}`, `{"Name":"A","URL":"u","Memo":"second"}`, "", []string{`"first"`, `"second"`}},
 		{"conflicting URLs survive", `{"Name":"A","URL":"u","Memo":"first"}`, `{"Name":"A","URL":"another","Memo":"second"}`, "", []string{`"first"`, `"second"`}},
-		{"compatible later rows merge", `{"Name":"A","URL":"u","Memo":"first"}`, `{"Name":"A","URL":"u","Memo":"second"}`, `,{"Name":"A","URL":"u","Memo":"second","Note":"manual"}`, []string{`"first"`, `"second"`}},
+		{"compatible later rows survive", `{"Name":"A","URL":"u","Memo":"first"}`, `{"Name":"A","URL":"u","Memo":"second"}`, `,{"Name":"A","URL":"u","Memo":"second","Note":"manual"}`, []string{`"first"`, `"second"`, `"second"`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := NewMemStore()
@@ -477,7 +564,7 @@ func TestUnrelatedAuthorUpdatePreservesDuplicateManualFields(t *testing.T) {
 				t.Fatalf("memos=%v want=%v", got, tc.want)
 			}
 			if tc.additional != "" && string(rows[len(rows)-1].Extra["Note"]) != `"manual"` {
-				t.Fatalf("merged rows=%s", object.Body)
+				t.Fatalf("author rows=%s", object.Body)
 			}
 		})
 	}

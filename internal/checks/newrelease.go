@@ -24,21 +24,39 @@ var (
 
 type newReleaseRun struct {
 	excluded     map[string]bool
-	handled      map[[2]string]bool
+	handled      map[[2]string]handledAuthorRelease
 	contributors map[string][]string
+}
+
+type handledAuthorRelease struct {
+	release candidateAuthorRelease
+	history []storage.AuthorReleaseWrite
 }
 
 func newReleaseChecks() *newReleaseRun {
 	return &newReleaseRun{
-		excluded: make(map[string]bool), handled: make(map[[2]string]bool),
+		excluded: make(map[string]bool), handled: make(map[[2]string]handledAuthorRelease),
 		contributors: make(map[string][]string),
 	}
 }
 
-func (run *newReleaseRun) handledAuthors(asin string, authors []string) {
-	for _, author := range authors {
-		run.handled[[2]string{asin, author}] = true
+func (run *newReleaseRun) protectCandidateAuthors(pending candidateWork) {
+	for _, author := range pending.authors() {
+		key := [2]string{pending.Kindle.Book.ASIN, author}
+		if _, handled := run.handled[key]; !handled {
+			run.handled[key] = handledAuthorRelease{release: pending.authorRelease(), history: pending.AuthorReleaseWrites[author]}
+		}
 	}
+}
+
+func (run *newReleaseRun) skipAuthorUpdate(asin, author string, release candidateAuthorRelease) bool {
+	handled, exists := run.handled[[2]string{asin, author}]
+	if !exists {
+		return false
+	}
+	previous := handled.release
+	return !release.FromProduct ||
+		(previous.Date.Equal(release.Date) && previous.Title == release.Title && previous.URL == release.URL)
 }
 
 func (r *Runner) checkAuthor(ctx context.Context, author string, trackedAuthors []string, run *newReleaseRun) error {
@@ -201,17 +219,15 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 	}
 	if wasNotified || r.journal.state.Seen[record.ASIN] || !releaseDayJST(date).After(now) {
 		contributors, verified := run.contributors[record.ASIN]
+		release := pending.authorRelease()
 		pending.setAuthors(slices.DeleteFunc(pending.authors(), func(name string) bool {
-			return run.handled[[2]string{record.ASIN, name}] || (verified && !authorMatches(name, contributors))
+			return run.skipAuthorUpdate(record.ASIN, name, release) || (verified && !authorMatches(name, contributors))
 		}))
 		if pending.Author == "" {
 			return fetchedProduct, nil
 		}
-		_, err := r.applyCandidateAuthors(ctx, &pending)
-		if err == nil {
-			run.handledAuthors(record.ASIN, pending.authors())
-		}
-		return true, err
+		_, err := r.applyCandidateAuthors(ctx, &pending, run)
+		return fetchedProduct, err
 	}
 	exists, err := r.upcoming.Exists(ctx, record.ASIN)
 	if err != nil {

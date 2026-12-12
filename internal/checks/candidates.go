@@ -133,7 +133,7 @@ func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, r
 	asin := pending.Kindle.Book.ASIN
 	if pending.NotificationStarted {
 		if pending.Kind == NewRelease {
-			run.handledAuthors(asin, pending.authors())
+			run.protectCandidateAuthors(pending)
 		}
 		r.logger.WarnContext(ctx, "candidate_notification_outcome_unknown", "asin", asin)
 		return r.finishCandidate(asin, true)
@@ -180,11 +180,11 @@ func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, r
 			}
 		}
 		var err error
-		trackedAuthor, err = r.applyCandidateAuthors(ctx, &pending)
+		trackedAuthor, err = r.applyCandidateAuthors(ctx, &pending, run)
 		if err != nil {
 			return err
 		}
-		run.handledAuthors(asin, pending.authors())
+		run.protectCandidateAuthors(pending)
 	}
 	bookRecord := pending.Kindle.Book
 	checked := pending.Paper
@@ -334,7 +334,7 @@ func (r *Runner) reconcileCandidateAuthors(ctx context.Context, asin, queryAutho
 }
 
 func sameAuthorWrite(first, second storage.AuthorReleaseWrite) bool {
-	return first.Before == second.Before && first.After == second.After
+	return first.Equal(second)
 }
 
 func (pending candidateWork) authorRelease() candidateAuthorRelease {
@@ -408,7 +408,7 @@ func (r *Runner) verifyCandidateRelease(ctx context.Context, pending *candidateW
 	return nil
 }
 
-func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWork) (bool, error) {
+func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWork, run *newReleaseRun) (bool, error) {
 	authors := pending.authors()
 	if len(authors) == 0 {
 		return false, nil
@@ -436,12 +436,22 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 	}
 	_, persisted := r.journal.state.Pending[pending.Kindle.Book.ASIN]
 	trackWrites := persisted && pending.canRefreshUpcoming()
-	latest := storage.AuthorRelease{Date: release.Date, Title: release.Title, URL: release.URL}
+	latest := release.latestRelease()
 	var tracked bool
 	for _, author := range authors {
-		var recordWrites func([]storage.AuthorReleaseWrite) (func() error, error)
+		key := [2]string{pending.Kindle.Book.ASIN, author}
+		history := pending.AuthorReleaseWrites[author]
+		var baseline *storage.AuthorRelease
+		if run != nil && !persisted {
+			if handled, exists := run.handled[key]; exists {
+				history = handled.history
+				previous := handled.release.latestRelease()
+				baseline = &previous
+			}
+		}
+		var recordWrites func([]storage.AuthorReleaseWrite) (func(error) error, error)
 		if trackWrites {
-			recordWrites = func(writes []storage.AuthorReleaseWrite) (func() error, error) {
+			recordWrites = func(writes []storage.AuthorReleaseWrite) (func(error) error, error) {
 				previous := pending.AuthorReleaseWrites
 				history := slices.Clone(previous[author])
 				for _, write := range writes {
@@ -455,27 +465,54 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 				byAuthor := make(map[string][]storage.AuthorReleaseWrite, len(pending.AuthorReleaseWrites)+1)
 				maps.Copy(byAuthor, pending.AuthorReleaseWrites)
 				byAuthor[author] = history
-				pending.AuthorReleaseWrites = byAuthor
-				if err := r.savePending(*pending); err != nil {
+				proposed := *pending
+				proposed.AuthorReleaseWrites = byAuthor
+				before := r.journal.state
+				if err := r.journal.prepareRequest(ctx, proposed.save, authorRequestArmed); err != nil {
+					r.journal.state = before
 					return nil, err
 				}
-				return func() error {
-					pending.AuthorReleaseWrites = previous
-					return r.savePending(*pending)
+				return func(putErr error) error {
+					if err := r.journal.finishAuthorRequest(putErr, before); err != nil {
+						return err
+					}
+					if putErr == nil {
+						pending.AuthorReleaseWrites = byAuthor
+					}
+					return nil
+				}, nil
+			}
+		} else if run != nil && !persisted {
+			recordWrites = func(writes []storage.AuthorReleaseWrite) (func(error) error, error) {
+				return func(putErr error) error {
+					if putErr == nil {
+						history = append(slices.Clone(history), writes...)
+					}
+					return nil
 				}, nil
 			}
 		}
-		_, exists, err := r.authors.ApplyLatestReleaseWithHistory(ctx, author, latest, pending.AuthorReleaseWrites[author], recordWrites)
+		_, exists, err := r.authors.ApplyLatestReleaseWithHistory(ctx, author, latest, history, baseline, recordWrites)
 		if err != nil {
 			return false, err
 		}
 		tracked = tracked || exists
+		if run != nil {
+			if persisted {
+				history = pending.AuthorReleaseWrites[author]
+			}
+			run.handled[key] = handledAuthorRelease{release: release, history: history}
+		}
 	}
 	return tracked, nil
 }
 
+func (release candidateAuthorRelease) latestRelease() storage.AuthorRelease {
+	return storage.AuthorRelease{Date: release.Date, Title: release.Title, URL: release.URL}
+}
+
 func (r *Runner) updatePaperAuthors(ctx context.Context, pending candidateWork, queued bool) error {
-	if _, err := r.applyCandidateAuthors(ctx, &pending); err != nil {
+	if _, err := r.applyCandidateAuthors(ctx, &pending, nil); err != nil {
 		return err
 	}
 	asin := pending.Kindle.Book.ASIN

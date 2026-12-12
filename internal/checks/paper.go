@@ -41,24 +41,21 @@ func (r *Runner) checkPaperBook(ctx context.Context, asin string) error {
 		}
 	}
 	source, otherSources := sources[0], sources[1:]
-	if prior, found := r.journal.state.PaperMatches[asin]; found && !slices.ContainsFunc(paper.Editions, func(edition amazon.Edition) bool {
-		return edition.ASIN == prior.KindleASIN
-	}) {
-		if slices.Contains(paper.UnclassifiedEditions, prior.KindleASIN) {
-			paper.Editions = append([]amazon.Edition{{ASIN: prior.KindleASIN, Format: "unknown"}}, paper.Editions...)
-		} else if err := r.forgetPaperMatch(asin); err != nil {
-			return err
+	if prior, found := r.journal.state.PaperMatches[asin]; found {
+		for _, cached := range prior.editions() {
+			if slices.ContainsFunc(paper.Editions, func(edition amazon.Edition) bool { return edition.ASIN == cached.KindleASIN }) {
+				continue
+			}
+			if slices.Contains(paper.UnclassifiedEditions, cached.KindleASIN) {
+				paper.Editions = append(slices.Clone(paper.Editions), amazon.Edition{ASIN: cached.KindleASIN, Format: "unknown"})
+			} else if err := r.forgetPaperEdition(asin, cached.KindleASIN); err != nil {
+				return err
+			}
 		}
 	}
 	kindle, release, err := r.matchKindleEdition(ctx, asin, paper, source.Book.ReleaseDate)
 	if err != nil {
 		return err
-	}
-	if prior, found := r.journal.state.PaperMatches[asin]; found &&
-		(prior.KindleASIN != kindle.ASIN || !sameReleaseDay(prior.ReleaseDate, release)) {
-		if err := r.forgetPaperMatch(asin); err != nil {
-			return err
-		}
 	}
 	if kindle.ASIN == "" {
 		return nil
@@ -124,16 +121,44 @@ func (r *Runner) finishPaperCandidate(ctx context.Context, pending candidateWork
 
 func (r *Runner) rememberPaperMatch(paper storage.BookRecord, otherSources []storage.BookRecord, kindle book.KindleBook) error {
 	asin := paper.Book.ASIN
-	previous := r.journal.state.PaperMatches[asin]
-	if previous.KindleASIN == kindle.ASIN && sameReleaseDay(previous.ReleaseDate, kindle.ReleaseDate) &&
-		previous.Source.Matches(paper) && slices.EqualFunc(previous.OtherSources, otherSources, storage.BookRecord.Matches) {
+	matches := r.journal.state.PaperMatches[asin].editions()
+	next := paperMatch{Source: paper, OtherSources: otherSources, KindleASIN: kindle.ASIN, ReleaseDate: kindle.ReleaseDate}
+	index := slices.IndexFunc(matches, func(match paperMatch) bool { return match.KindleASIN == kindle.ASIN })
+	if index >= 0 {
+		previous := matches[index]
+		if sameReleaseDay(previous.ReleaseDate, kindle.ReleaseDate) && previous.Source.Matches(paper) &&
+			slices.EqualFunc(previous.OtherSources, otherSources, storage.BookRecord.Matches) {
+			return nil
+		}
+		matches[index] = next
+	} else {
+		matches = append(matches, next)
+	}
+	return r.savePaperEditions(asin, matches)
+}
+
+func (match paperMatch) editions() []paperMatch {
+	if match.KindleASIN == "" {
 		return nil
 	}
-	return r.journal.update(func(state *candidateState) {
-		state.PaperMatches[asin] = paperMatch{
-			Source: paper, OtherSources: otherSources, KindleASIN: kindle.ASIN, ReleaseDate: kindle.ReleaseDate,
-		}
-	})
+	alternatives := match.Alternatives
+	match.Alternatives = nil
+	return append([]paperMatch{match}, alternatives...)
+}
+
+func (r *Runner) savePaperEditions(asin string, matches []paperMatch) error {
+	if len(matches) == 0 {
+		return r.forgetPaperMatch(asin)
+	}
+	primary := matches[0]
+	primary.Alternatives = matches[1:]
+	return r.journal.update(func(state *candidateState) { state.PaperMatches[asin] = primary })
+}
+
+func (r *Runner) forgetPaperEdition(paperASIN, editionASIN string) error {
+	matches := r.journal.state.PaperMatches[paperASIN].editions()
+	matches = slices.DeleteFunc(matches, func(match paperMatch) bool { return match.KindleASIN == editionASIN })
+	return r.savePaperEditions(paperASIN, matches)
 }
 
 func (r *Runner) forgetPaperMatch(asin string) error {
@@ -167,8 +192,12 @@ func (r *Runner) paperQueue(ctx context.Context) ([]book.KindleBook, error) {
 			continue
 		}
 		seen[asin] = true
-		if match, found := matches[asin]; found && match.Source.Matches(record) &&
-			slices.EqualFunc(match.OtherSources, sources[asin][1:], storage.BookRecord.Matches) {
+		foundMatch := false
+		for _, match := range matches[asin].editions() {
+			if !match.Source.Matches(record) ||
+				!slices.EqualFunc(match.OtherSources, sources[asin][1:], storage.BookRecord.Matches) {
+				continue
+			}
 			if confirmed == nil {
 				confirmed, err = r.savedKindleReleaseDays(ctx)
 				if err != nil {
@@ -178,10 +207,13 @@ func (r *Runner) paperQueue(ctx context.Context) ([]book.KindleBook, error) {
 			if slices.ContainsFunc(confirmed[match.KindleASIN], func(date time.Time) bool {
 				return sameReleaseDay(date, match.ReleaseDate)
 			}) {
-				continue
+				foundMatch = true
+				break
 			}
 		}
-		queue = append(queue, record.Book)
+		if !foundMatch {
+			queue = append(queue, record.Book)
+		}
 	}
 	return queue, nil
 }
@@ -204,8 +236,9 @@ func (r *Runner) matchKindleEdition(ctx context.Context, asin string, paper amaz
 	var failures []error
 	var paperDateErr error
 	for _, edition := range paper.Editions {
-		prior, matchedBefore := r.journal.state.PaperMatches[asin]
-		matchedBefore = matchedBefore && prior.KindleASIN == edition.ASIN
+		cached := r.journal.state.PaperMatches[asin].editions()
+		priorIndex := slices.IndexFunc(cached, func(match paperMatch) bool { return match.KindleASIN == edition.ASIN })
+		matchedBefore := priorIndex >= 0
 		if edition.ASIN == asin || (edition.Format != "kindle" && !matchedBefore) {
 			continue
 		}
@@ -219,7 +252,7 @@ func (r *Runner) matchKindleEdition(ctx context.Context, asin string, paper amaz
 		}
 		if kindle.Format != "kindle" {
 			if matchedBefore && (kindle.Format == "paper" || kindle.Format == "other") {
-				if err := r.forgetPaperMatch(asin); err != nil {
+				if err := r.forgetPaperEdition(asin, edition.ASIN); err != nil {
 					return amazon.Product{}, time.Time{}, err
 				}
 			}
@@ -238,8 +271,8 @@ func (r *Runner) matchKindleEdition(ctx context.Context, asin string, paper amaz
 			}
 		}
 		matchesPaper := paperDateErr == nil && sameReleaseDay(paperDate, release)
-		if matchedBefore && (!sameReleaseDay(prior.ReleaseDate, release) || (paperDateErr == nil && !matchesPaper)) {
-			if err := r.forgetPaperMatch(asin); err != nil {
+		if matchedBefore && (!sameReleaseDay(cached[priorIndex].ReleaseDate, release) || (paperDateErr == nil && !matchesPaper)) {
+			if err := r.forgetPaperEdition(asin, edition.ASIN); err != nil {
 				return amazon.Product{}, time.Time{}, err
 			}
 		}

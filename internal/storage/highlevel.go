@@ -306,11 +306,11 @@ func (s *AuthorFileStore) UpdateLatestRelease(ctx context.Context, authorName st
 }
 
 func (s *AuthorFileStore) ApplyLatestRelease(ctx context.Context, authorName string, releaseDate time.Time, title, url string) (bool, bool, error) {
-	return s.ApplyLatestReleaseWithHistory(ctx, authorName, AuthorRelease{Date: releaseDate, Title: title, URL: url}, nil, nil)
+	return s.ApplyLatestReleaseWithHistory(ctx, authorName, AuthorRelease{Date: releaseDate, Title: title, URL: url}, nil, nil, nil)
 }
 
 func (s *AuthorFileStore) ApplyLatestReleaseWithHistory(ctx context.Context, authorName string, release AuthorRelease,
-	history []AuthorReleaseWrite, recordWrites func([]AuthorReleaseWrite) (func() error, error)) (bool, bool, error) {
+	history []AuthorReleaseWrite, baseline *AuthorRelease, recordWrites func([]AuthorReleaseWrite) (func(error) error, error)) (bool, bool, error) {
 	var changed bool
 	var exists bool
 	var writes []AuthorReleaseWrite
@@ -318,13 +318,14 @@ func (s *AuthorFileStore) ApplyLatestReleaseWithHistory(ctx context.Context, aut
 		changed, exists = false, false
 		writes = nil
 		rows := make([]authorReleaseRow, 0, len(records))
+		claimed := make(map[string]bool)
 		for _, r := range records {
 			if r.Author.Name != authorName {
 				rows = append(rows, authorReleaseRow{record: r})
 				continue
 			}
 			exists = true
-			next, updated, err := planAuthorRelease(r, release, history, recordWrites != nil)
+			next, updated, err := planAuthorRelease(r, release, history, baseline, recordWrites != nil, claimed)
 			if err != nil {
 				return nil, err
 			}
@@ -335,7 +336,9 @@ func (s *AuthorFileStore) ApplyLatestReleaseWithHistory(ctx context.Context, aut
 		for i, row := range rows {
 			updated[i] = row.record
 		}
-		groups := groupAuthorRecords(updated, func(index int) bool { return rows[index].noMerge })
+		groups := groupAuthorRecords(updated, func(index int) bool {
+			return rows[index].noMerge || updated[index].Author.Name != authorName
+		})
 		for _, group := range groups {
 			if recordWrites == nil {
 				break
@@ -349,13 +352,13 @@ func (s *AuthorFileStore) ApplyLatestReleaseWithHistory(ctx context.Context, aut
 				return nil, err
 			}
 			for _, digest := range before {
-				if digest != after {
+				if digest != after || len(group.sources) > 1 {
 					writes = append(writes, AuthorReleaseWrite{Before: digest, After: after, OriginalRows: origins})
 				}
 			}
 		}
 		return authorGroupRecords(groups), nil
-	}, func() (func() error, error) {
+	}, func() (func(error) error, error) {
 		if recordWrites != nil && len(writes) > 0 {
 			return recordWrites(writes)
 		}
@@ -364,7 +367,8 @@ func (s *AuthorFileStore) ApplyLatestReleaseWithHistory(ctx context.Context, aut
 	return changed, exists, err
 }
 
-func planAuthorRelease(record AuthorRecord, release AuthorRelease, history []AuthorReleaseWrite, track bool) ([]authorReleaseRow, bool, error) {
+func planAuthorRelease(record AuthorRecord, release AuthorRelease, history []AuthorReleaseWrite, baseline *AuthorRelease,
+	track bool, claimed map[string]bool) ([]authorReleaseRow, bool, error) {
 	row := authorReleaseRow{record: record, origins: []authorReleaseOrigin{{Record: record}}}
 	update := release.Date.After(record.Author.LatestReleaseDate)
 	if track {
@@ -373,11 +377,14 @@ func planAuthorRelease(record AuthorRecord, release AuthorRelease, history []Aut
 			return nil, false, err
 		}
 		if previous, found := matchingAuthorWrite(history, digest); found {
+			if claimed[digest] {
+				return []authorReleaseRow{row}, false, nil
+			}
+			claimed[digest] = true
 			row.before = digest
 			row.origins = previous.OriginalRows
 			row.noMerge = len(previous.OriginalRows) == 0
-			if release.Date.Equal(record.Author.LatestReleaseDate) && release.Title == record.Author.LatestReleaseTitle &&
-				release.URL == record.Author.LatestReleaseURL {
+			if release.matches(record.Author) {
 				return []authorReleaseRow{row}, false, nil
 			}
 			if row.noMerge {
@@ -387,17 +394,22 @@ func planAuthorRelease(record AuthorRecord, release AuthorRelease, history []Aut
 			rows := make([]authorReleaseRow, 0, len(previous.OriginalRows))
 			for _, origin := range previous.OriginalRows {
 				next := authorReleaseRow{record: origin.Record, origins: []authorReleaseOrigin{origin}}
-				if origin.Owned {
+				if origin.Owned && (sameAuthorReleaseBook(origin.Record.Author.LatestReleaseURL, release.URL) ||
+					release.Date.After(origin.Record.Author.LatestReleaseDate)) {
 					next.record = authorWithRelease(origin.Record, release)
 					next.before = digest
+				} else {
+					next.origins[0].Owned = false
 				}
 				rows = append(rows, next)
 			}
 			return rows, true, nil
 		}
-		update = update && (len(history) == 0 || slices.ContainsFunc(history, func(write AuthorReleaseWrite) bool {
-			return write.Before == digest
-		}))
+		if len(history) > 0 {
+			update = update && slices.ContainsFunc(history, func(write AuthorReleaseWrite) bool { return write.Before == digest })
+		} else if baseline != nil {
+			update = baseline.matches(record.Author) && !release.matches(record.Author)
+		}
 		if update {
 			row.before = digest
 			row.origins[0].Owned = true
@@ -407,6 +419,29 @@ func planAuthorRelease(record AuthorRecord, release AuthorRelease, history []Aut
 		row.record = authorWithRelease(record, release)
 	}
 	return []authorReleaseRow{row}, update, nil
+}
+
+func (release AuthorRelease) matches(author book.Author) bool {
+	return release.Date.Equal(author.LatestReleaseDate) && release.Title == author.LatestReleaseTitle &&
+		release.URL == author.LatestReleaseURL
+}
+
+func sameAuthorReleaseBook(first, second string) bool {
+	if first != "" && book.CleanURL(first) == book.CleanURL(second) {
+		return true
+	}
+	asin := book.AmazonBookASIN(first)
+	return asin != "" && asin == book.AmazonBookASIN(second)
+}
+
+func (write AuthorReleaseWrite) Equal(other AuthorReleaseWrite) bool {
+	return write.Before == other.Before && write.After == other.After &&
+		slices.EqualFunc(write.OriginalRows, other.OriginalRows, func(a, b authorReleaseOrigin) bool {
+			left, right := a.Record.Author, b.Record.Author
+			return a.Owned == b.Owned && left.Name == right.Name && left.URL == right.URL &&
+				left.LatestReleaseTitle == right.LatestReleaseTitle && left.LatestReleaseURL == right.LatestReleaseURL &&
+				left.LatestReleaseDate.Equal(right.LatestReleaseDate) && maps.EqualFunc(a.Record.Extra, b.Record.Extra, sameJSONValue)
+		})
 }
 
 func authorWithRelease(record AuthorRecord, release AuthorRelease) AuthorRecord {
@@ -454,14 +489,26 @@ func (s *AuthorFileStore) RestoreLatestRelease(ctx context.Context, author strin
 	return mutateAuthors(ctx, s.store, s.key, defaultMergeRetries, func(records []AuthorRecord) ([]AuthorRecord, error) {
 		restored := false
 		next := make([]AuthorRecord, 0, len(records))
+		claimed := make(map[string]bool)
 		for _, record := range records {
 			if record.Author.Name != author {
 				next = append(next, record)
 				continue
 			}
-			rows, changed, err := restoreAuthorRecord(record, history, make(map[string]bool))
+			digest, err := authorRecordDigest(record)
 			if err != nil {
 				return nil, err
+			}
+			if claimed[digest] {
+				next = append(next, record)
+				continue
+			}
+			rows, changed, err := restoreAuthorRecord(record, digest, history, make(map[string]bool))
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				claimed[digest] = true
 			}
 			next = append(next, rows...)
 			restored = restored || changed
@@ -469,15 +516,12 @@ func (s *AuthorFileStore) RestoreLatestRelease(ctx context.Context, author strin
 		if !restored {
 			return nil, nil
 		}
-		return authorGroupRecords(groupAuthorRecords(next, nil)), nil
+		sort.SliceStable(next, func(i, j int) bool { return book.AuthorBefore(next[i].Author, next[j].Author) })
+		return next, nil
 	}, nil)
 }
 
-func restoreAuthorRecord(record AuthorRecord, history []AuthorReleaseWrite, visited map[string]bool) ([]AuthorRecord, bool, error) {
-	digest, err := authorRecordDigest(record)
-	if err != nil {
-		return nil, false, err
-	}
+func restoreAuthorRecord(record AuthorRecord, digest string, history []AuthorReleaseWrite, visited map[string]bool) ([]AuthorRecord, bool, error) {
 	previous, found := matchingAuthorWrite(history, digest)
 	if !found || len(previous.OriginalRows) == 0 || visited[digest] {
 		return []AuthorRecord{record}, false, nil
@@ -490,7 +534,11 @@ func restoreAuthorRecord(record AuthorRecord, history []AuthorReleaseWrite, visi
 			rows = append(rows, origin.Record)
 			continue
 		}
-		restored, _, err := restoreAuthorRecord(origin.Record, history, visited)
+		originDigest, err := authorRecordDigest(origin.Record)
+		if err != nil {
+			return nil, false, err
+		}
+		restored, _, err := restoreAuthorRecord(origin.Record, originDigest, history, visited)
 		if err != nil {
 			return nil, false, err
 		}
@@ -546,7 +594,7 @@ func (q *KnownStateQuerier) KnownState(ctx context.Context, kindleASIN, paperASI
 }
 
 func mutateAuthors(ctx context.Context, store ObjectStore, key string, maxRetry int, mutate func([]AuthorRecord) ([]AuthorRecord, error),
-	beforeWrite func() (func() error, error)) error {
+	beforeWrite func() (func(error) error, error)) error {
 	var lastErr error
 	for attempt := 0; attempt <= maxRetry; attempt++ {
 		obj, err := store.Get(ctx, key)
@@ -571,24 +619,25 @@ func mutateAuthors(ctx context.Context, store ObjectStore, key string, maxRetry 
 		if bytes.Equal(body, obj.Body) {
 			return nil
 		}
-		var rejectWrite func() error
+		var finishWrite func(error) error
 		if beforeWrite != nil {
-			rejectWrite, err = beforeWrite()
+			finishWrite, err = beforeWrite()
 			if err != nil {
 				return err
 			}
 		}
-		if err := store.Put(ctx, key, body, PutOptions{IfMatch: obj.ETag}); err != nil {
-			if rejectWrite != nil && (errors.Is(err, ErrPreconditionFailed) || errors.Is(err, ErrWriteRejected)) {
-				if receiptErr := rejectWrite(); receiptErr != nil {
-					return errors.Join(err, receiptErr)
-				}
+		putErr := store.Put(ctx, key, body, PutOptions{IfMatch: obj.ETag})
+		if finishWrite != nil {
+			if receiptErr := finishWrite(putErr); receiptErr != nil {
+				return errors.Join(putErr, receiptErr)
 			}
-			if errors.Is(err, ErrPreconditionFailed) && attempt < maxRetry {
-				lastErr = err
+		}
+		if putErr != nil {
+			if errors.Is(putErr, ErrPreconditionFailed) && attempt < maxRetry {
+				lastErr = putErr
 				continue
 			}
-			return fmt.Errorf("put %s: %w", key, err)
+			return fmt.Errorf("put %s: %w", key, putErr)
 		}
 		return nil
 	}

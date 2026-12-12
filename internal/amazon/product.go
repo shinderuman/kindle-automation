@@ -2,7 +2,6 @@ package amazon
 
 import (
 	"encoding/json"
-	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -44,7 +43,6 @@ const (
 
 var (
 	asinPattern     = regexp.MustCompile(`^[A-Z0-9]{10}$`)
-	productPath     = regexp.MustCompile(`/(?:dp|gp/product|kindle-dbs/product)/([A-Z0-9]{10})(?:/|$)`)
 	formatInByline  = regexp.MustCompile(`形式\s*[:：]\s*(.+)$`)
 	yenPattern      = regexp.MustCompile(`[¥￥]\s*([0-9]+(?:,[0-9]{3})*)(?:\.0+)?(?:[^0-9,.]|$)`)
 	exactYenPattern = regexp.MustCompile(`^[¥￥]\s*([0-9]+(?:,[0-9]{3})*)(?:\.0+)?$`)
@@ -60,15 +58,7 @@ func ValidASIN(asin string) bool {
 }
 
 func asinFromLink(href string) string {
-	u, err := url.Parse(href)
-	if err != nil || (u.IsAbs() && u.Scheme != "https" && u.Scheme != "http") ||
-		(u.Host != "" && !isAmazonHost(u.Hostname())) {
-		return ""
-	}
-	if match := productPath.FindStringSubmatch(u.Path); match != nil {
-		return match[1]
-	}
-	return ""
+	return book.AmazonBookASIN(href)
 }
 
 func nodeText(s *goquery.Selection) string {
