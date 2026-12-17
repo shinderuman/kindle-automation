@@ -250,7 +250,7 @@ func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, r
 	if pending.Paper != nil && !sameReleaseDay(upcoming.Book.ReleaseDate, pending.Kindle.Book.ReleaseDate) {
 		return r.finishCandidate(asin, true)
 	}
-	if _, err := r.notified.InsertIfMissing(ctx, bookRecord); err != nil {
+	if _, err := r.notified.InsertIfMissing(ctx, upcoming.Book); err != nil {
 		return err
 	}
 	if !pending.Notify {
@@ -328,26 +328,7 @@ func (r *Runner) reconcileCandidateAuthors(ctx context.Context, asin, queryAutho
 	if !maps.EqualFunc(previous, rejected, func(first, second []storage.AuthorReleaseWrite) bool {
 		return slices.EqualFunc(first, second, sameAuthorWrite)
 	}) {
-		var revision string
-		for author := range previous {
-			if _, denied := rejected[author]; denied || !hasPendingRestore(r.journal.state.ConsumedAuthorRestores[author]) {
-				continue
-			}
-			var err error
-			revision, err = r.authors.RestoreRevision(ctx)
-			if err != nil {
-				return err
-			}
-			break
-		}
 		if err := r.journal.update(func(state *candidateState) {
-			if revision != "" {
-				for author, history := range previous {
-					if _, denied := rejected[author]; !denied {
-						state.cancelUnappliedRestore(author, history, revision)
-					}
-				}
-			}
 			if len(rejected) == 0 {
 				delete(state.RejectedContributors, asin)
 			} else {
@@ -362,10 +343,7 @@ func (r *Runner) reconcileCandidateAuthors(ctx context.Context, asin, queryAutho
 			if authorMatches(author, contributors) {
 				continue
 			}
-			if err := r.retryAuthorRestores(ctx, author); err != nil {
-				return err
-			}
-			if err := r.restoreRejectedAuthor(ctx, author, false); err != nil {
+			if err := r.restoreRejectedAuthor(ctx, author); err != nil {
 				return err
 			}
 		}
@@ -375,80 +353,60 @@ func (r *Runner) reconcileCandidateAuthors(ctx context.Context, asin, queryAutho
 
 const unconfirmedRestore = "unconfirmed"
 
-func hasPendingRestore(receipts map[string]string) bool {
-	for _, revision := range receipts {
-		if revision != "" && revision != unconfirmedRestore {
-			return true
-		}
-	}
-	return false
-}
-
-func (state *candidateState) cancelUnappliedRestore(author string, history []storage.AuthorReleaseWrite, revision string) {
-	used := maps.Clone(state.ConsumedAuthorRestores[author])
-	for _, write := range history {
-		if used[write.After] == revision {
-			delete(used, write.After)
-		}
-		for _, alias := range state.AuthorRestoreAliases[author] {
-			if alias.Predecessor == write.After && used[alias.Write.After] == revision {
-				delete(used, alias.Write.After)
-			}
-		}
-	}
-	if len(used) == 0 {
-		delete(state.ConsumedAuthorRestores, author)
-	} else {
-		state.ConsumedAuthorRestores[author] = used
-	}
-	if attempt := state.RestoreAttempt; attempt != nil && attempt.Author == author &&
-		!slices.ContainsFunc(attempt.Digests, func(digest string) bool { return used[digest] == attempt.Revision }) {
-		state.RestoreAttempt = nil
-	}
-}
-
 func (r *Runner) resolveAuthorRestore(ctx context.Context) error {
-	attempt := r.journal.state.RestoreAttempt
-	if attempt == nil {
+	if len(r.journal.state.RestoreAttempts) == 0 {
 		return nil
 	}
 	snapshot, err := r.authors.RestoreStatus(ctx)
 	if err != nil {
 		return err
 	}
-	return r.reconcileAuthorRestore(ctx, attempt, snapshot)
+	return r.reconcileAuthorRestore(ctx, snapshot)
 }
 
-func (r *Runner) reconcileAuthorRestore(ctx context.Context, attempt *authorRestoreAttempt, snapshot storage.AuthorRestoreSnapshot) error {
-	revision := snapshot.Revision
-	if snapshot.RestoreID != "" && snapshot.RestoreID == attempt.ID {
-		return r.journal.confirmRestore()
+func (r *Runner) reconcileAuthorRestore(ctx context.Context, snapshot storage.AuthorRestoreSnapshot) error {
+	if _, found := r.journal.state.RestoreAttempts[snapshot.RestoreID]; found {
+		if err := r.journal.confirmRestore(snapshot.RestoreID); err != nil {
+			return err
+		}
 	}
-	r.logger.WarnContext(ctx, "author_restore_unconfirmed", "author", attempt.Author)
-	if revision != "" && revision == attempt.Revision {
-		return nil
-	}
-	return r.journal.update(func(state *candidateState) {
-		state.recordAuthorRestores(attempt.Author, slices.Concat(attempt.Digests, attempt.Results), unconfirmedRestore)
-		state.RestoreAttempt = nil
-	})
-}
-
-func (r *Runner) retryAuthorRestores(ctx context.Context, except string) error {
-	if err := r.resolveAuthorRestore(ctx); err != nil {
-		return err
-	}
-	for _, author := range slices.Sorted(maps.Keys(r.journal.state.ConsumedAuthorRestores)) {
-		if author != except && hasPendingRestore(r.journal.state.ConsumedAuthorRestores[author]) {
-			if err := r.restoreRejectedAuthor(ctx, author, true); err != nil {
-				return err
-			}
+	for id, attempt := range r.journal.state.RestoreAttempts {
+		if attempt.Revision == unconfirmedRestore || snapshot.Revision != "" && snapshot.Revision == attempt.Revision {
+			continue
+		}
+		r.logger.WarnContext(ctx, "author_restore_unconfirmed", "author", attempt.Author)
+		if err := r.journal.update(func(state *candidateState) {
+			state.recordAuthorRestores(attempt.Author, attempt.Digests, unconfirmedRestore)
+			attempt.Revision = unconfirmedRestore
+			state.RestoreAttempts[id] = attempt
+		}); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (r *Runner) restoreRejectedAuthor(ctx context.Context, author string, retryOnly bool) error {
+func (r *Runner) restoreReceipts(ctx context.Context, author string) func(storage.AuthorRestoreSnapshot) (map[string]string, storage.AuthorReleaseAliases, error) {
+	return func(snapshot storage.AuthorRestoreSnapshot) (map[string]string, storage.AuthorReleaseAliases, error) {
+		if err := r.reconcileAuthorRestore(ctx, snapshot); err != nil {
+			return nil, nil, err
+		}
+		used := r.journal.state.ConsumedAuthorRestores[author]
+		if len(r.journal.state.RestoreAttempts) > 0 {
+			used = maps.Clone(used)
+			for _, attempt := range r.journal.state.RestoreAttempts {
+				if attempt.Author == author && attempt.Revision == unconfirmedRestore {
+					for _, result := range attempt.Results {
+						used[result] = unconfirmedRestore
+					}
+				}
+			}
+		}
+		return used, r.journal.state.AuthorRestoreAliases[author], nil
+	}
+}
+
+func (r *Runner) restoreRejectedAuthor(ctx context.Context, author string) error {
 	history := r.rejectedAuthorWrites(author)
 	if len(history) == 0 {
 		return nil
@@ -463,19 +421,15 @@ func (r *Runner) restoreRejectedAuthor(ctx context.Context, author string, retry
 		}
 	}
 	return r.authors.RestoreLatestReleaseWithReceipt(ctx, author, storage.AuthorReleaseRestore{
-		Retained: retained, RetryOnly: retryOnly, History: history, Previous: r.journal.state.ConsumedAuthorRestores[author], Aliases: r.journal.state.AuthorRestoreAliases[author],
-		Reconcile: func(snapshot storage.AuthorRestoreSnapshot) (map[string]string, storage.AuthorReleaseAliases, error) {
-			if attempt := r.journal.state.RestoreAttempt; attempt != nil && attempt.Author == author {
-				if err := r.reconcileAuthorRestore(ctx, attempt, snapshot); err != nil {
-					return nil, nil, err
-				}
-			}
-			return r.journal.state.ConsumedAuthorRestores[author], r.journal.state.AuthorRestoreAliases[author], nil
-		},
+		Retained: retained, History: history, Previous: r.journal.state.ConsumedAuthorRestores[author], Aliases: r.journal.state.AuthorRestoreAliases[author],
+		Reconcile: r.restoreReceipts(ctx, author),
 		Record: func(digests, results []string, aliases []storage.AuthorReleaseAlias, revision, requestID string) (func(error) error, error) {
 
 			if err := r.journal.updateBeforeRequest(ctx, func(state *candidateState) {
-				state.RestoreAttempt = &authorRestoreAttempt{ID: requestID, Author: author, Digests: digests, Results: results, Revision: revision, Aliases: aliases}
+				if state.RestoreAttempts == nil {
+					state.RestoreAttempts = make(map[string]authorRestoreAttempt)
+				}
+				state.RestoreAttempts[requestID] = authorRestoreAttempt{Author: author, Digests: digests, Results: results, Revision: revision, Aliases: aliases}
 				if revision == "" {
 					revision = unconfirmedRestore
 				}
@@ -486,7 +440,7 @@ func (r *Runner) restoreRejectedAuthor(ctx context.Context, author string, retry
 			return func(putErr error) error {
 				switch {
 				case putErr == nil:
-					return r.journal.confirmRestore()
+					return r.journal.confirmRestore(requestID)
 				case errors.Is(putErr, storage.ErrPreconditionFailed), errors.Is(putErr, storage.ErrWriteRejected):
 					return r.journal.abortBeforeRequest()
 				}
@@ -646,9 +600,6 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 	latest := release.latestRelease()
 	var tracked bool
 	for _, author := range authors {
-		if err := r.retryAuthorRestores(ctx, ""); err != nil {
-			return false, err
-		}
 		key := [2]string{pending.Kindle.Book.ASIN, author}
 		history := pending.AuthorReleaseWrites[author]
 		var baseline *storage.AuthorRelease
@@ -658,7 +609,7 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 		var completed completedAuthorHistory
 		var observeOnly bool
 		var seenRelease *storage.SeenAuthorRelease
-		var matched []string
+		var matched, preserved []string
 		if prior, seen := r.journal.state.SeenAuthors[key[0]][author]; seen {
 			if persisted {
 				prior.Before = nil
@@ -764,7 +715,7 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 				before := r.journal.state
 				if err := r.journal.prepareRequest(ctx, func(state *candidateState) {
 					proposed.save(state)
-					state.rememberAuthor(key[0], author, release, writes)
+					state.rememberAuthor(key[0], author, release, writes, preserved)
 					if len(remainingAliases) != len(previousAliases) {
 						state.AuthorRestoreAliases[author] = remainingAliases
 					}
@@ -806,7 +757,7 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 							state.rememberCompletedAuthor(author, key[0], completedAuthorHistory{Writes: next, Observed: rows, Verified: release.FromProduct})
 						}
 						if state.Seen[key[0]] {
-							state.rememberAuthor(key[0], author, release, writes)
+							state.rememberAuthor(key[0], author, release, writes, preserved)
 						}
 					}, authorRequestArmed); err != nil {
 						r.journal.state = before
@@ -827,7 +778,7 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 			}
 		}
 		_, exists, err := r.authors.ApplyAuthorRelease(ctx, author, latest, storage.AuthorReleaseUpdate{
-			ObserveOnly: observeOnly, Seen: seenRelease, Matched: &matched,
+			Reconcile: r.restoreReceipts(ctx, author), ObserveOnly: observeOnly, Seen: seenRelease, Matched: &matched, Preserved: &preserved,
 			SearchCard: !persisted && !release.FromProduct,
 			History:    history, OtherWorks: otherWorks, Baseline: baseline, BaselineRows: baselineRows, Observed: observed,
 			Consumed: r.journal.state.ConsumedAuthorRestores[author], Aliases: r.journal.state.AuthorRestoreAliases[author],
@@ -853,9 +804,9 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 					return false, err
 				}
 			}
-			if !observeOnly && exists && release.FromProduct {
+			if !observeOnly && exists && (release.FromProduct || persisted && len(matched) > 0) {
 				entry := completedAuthorHistory{Writes: history, Observed: observed, Verified: release.FromProduct}
-				if err := r.journal.recordVerifiedAuthor(key[0], author, entry, matched); err != nil {
+				if err := r.journal.recordVerifiedAuthor(key[0], author, release, entry, preserved, matched); err != nil {
 					return false, err
 				}
 			}
@@ -865,7 +816,7 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 	return tracked, nil
 }
 
-func (j *CandidateJournal) recordVerifiedAuthor(asin, author string, entry completedAuthorHistory, matched []string) error {
+func (j *CandidateJournal) recordVerifiedAuthor(asin, author string, release candidateAuthorRelease, entry completedAuthorHistory, preserved, matched []string) error {
 	prior, checked := j.state.SeenAuthors[asin][author]
 	_, pending := j.state.Pending[asin]
 	remember := (j.state.Seen[asin] || pending && len(matched) > 0) && (!checked || slices.ContainsFunc(matched, func(id string) bool {
@@ -878,7 +829,7 @@ func (j *CandidateJournal) recordVerifiedAuthor(asin, author string, entry compl
 	}
 	return j.update(func(state *candidateState) {
 		if remember {
-			state.rememberAuthor(asin, author, candidateAuthorRelease{}, nil, matched...)
+			state.rememberAuthor(asin, author, release, nil, preserved, matched...)
 		}
 		if track {
 			state.rememberCompletedAuthor(author, asin, entry)
@@ -906,7 +857,7 @@ func (r *Runner) updatePaperAuthors(ctx context.Context, pending candidateWork, 
 
 func (r *Runner) finishStaleCandidate(ctx context.Context, pending candidateWork) error {
 	if pending.canRefreshUpcoming() && len(pending.AuthorReleaseWrites) > 0 {
-		if err := r.retryAuthorRestores(ctx, ""); err != nil {
+		if err := r.resolveAuthorRestore(ctx); err != nil {
 			return err
 		}
 	}
@@ -1027,6 +978,15 @@ func (r *Runner) saveUpcoming(ctx context.Context, pending *candidateWork) error
 	return r.savePending(*pending)
 }
 
+func (state *candidateState) awaitingRestore(author string) bool {
+	for _, attempt := range state.RestoreAttempts {
+		if attempt.Author == author {
+			return true
+		}
+	}
+	return false
+}
+
 func (state *candidateState) tracksAuthor(author string) bool {
 	for _, other := range state.Pending {
 		if len(other.AuthorReleaseWrites[author]) > 0 || other.AuthorObservations[author] != nil {
@@ -1043,12 +1003,20 @@ func (state *candidateState) rememberCompletedAuthor(author, asin string, entry 
 	state.CompletedAuthorWrites[author] = completed
 }
 
-func (state *candidateState) rememberAuthor(asin, author string, release candidateAuthorRelease, writes []storage.AuthorReleaseWrite, matched ...string) {
+func (state *candidateState) rememberAuthor(asin, author string, release candidateAuthorRelease, writes []storage.AuthorReleaseWrite, preserved []string, matched ...string) {
 	authors := make(map[string]storage.SeenAuthorRelease, len(state.SeenAuthors[asin])+1)
 	maps.Copy(authors, state.SeenAuthors[asin])
 	applied := authors[author]
 	applied.Before = slices.Clone(applied.Before)
+	for _, id := range preserved {
+		if !slices.Contains(applied.Before, id) {
+			applied.Before = append(applied.Before, id)
+		}
+	}
 	applied.Matched = slices.Clone(applied.Matched)
+	if len(matched) > 0 {
+		applied.Version = release.latestRelease()
+	}
 	for _, write := range writes {
 		if len(write.Returned) > 0 {
 			applied.Before = slices.DeleteFunc(applied.Before, func(digest string) bool {
@@ -1059,6 +1027,8 @@ func (state *candidateState) rememberAuthor(asin, author string, release candida
 			continue
 		}
 		applied.Version = release.latestRelease()
+		applied.Before = slices.DeleteFunc(applied.Before, func(id string) bool { return id == write.After })
+		applied.Matched = slices.DeleteFunc(applied.Matched, func(id string) bool { return id == write.Before })
 		matched = append(matched, write.After)
 		if !slices.Contains(applied.Before, write.Before) {
 			applied.Before = append(applied.Before, write.Before)
@@ -1100,7 +1070,7 @@ func (r *Runner) finishCandidate(asin string, seen bool) error {
 				delete(remaining, author)
 				state.SeenAuthors[asin] = remaining
 			} else if remember && !recorded {
-				state.rememberAuthor(asin, author, candidateAuthorRelease{}, nil)
+				state.rememberAuthor(asin, author, candidateAuthorRelease{}, nil, nil)
 			}
 			if state.tracksAuthor(author) {
 				if remember {
@@ -1108,10 +1078,9 @@ func (r *Runner) finishCandidate(asin string, seen bool) error {
 				}
 			} else {
 				delete(state.CompletedAuthorWrites, author)
-				delete(state.ConsumedAuthorRestores, author)
-				delete(state.AuthorRestoreAliases, author)
-				if attempt := state.RestoreAttempt; attempt != nil && attempt.Author == author {
-					state.RestoreAttempt = nil
+				if !state.awaitingRestore(author) {
+					delete(state.ConsumedAuthorRestores, author)
+					delete(state.AuthorRestoreAliases, author)
 				}
 				for rejectedASIN, rejected := range state.RejectedContributors {
 					if len(rejected[author]) > 0 {

@@ -910,3 +910,47 @@ func TestBookFileStore_ApplyRetentionAndExists_Boundary(t *testing.T) {
 		t.Errorf("発売日が now より1日後は保持される: %s", body)
 	}
 }
+
+func TestAuthorRestoreProtectsManualPredecessorInEitherOrder(t *testing.T) {
+	for _, order := range []string{"XY", "YX", "X"} {
+		t.Run(order, func(t *testing.T) {
+			store := NewMemStore()
+			authors := NewAuthorFileStore(store, "authors")
+			var writes []AuthorReleaseWrite
+			rows := map[rune]AuthorRecord{}
+			var previous AuthorRecord
+			for _, title := range "OXY" {
+				row := AuthorRecord{Author: book.Author{Name: "A", LatestReleaseTitle: string(title)}}
+				rows[title] = row
+				if title != 'O' {
+					before, err := authorRecordDigest(previous)
+					if err != nil {
+						t.Fatal(err)
+					}
+					after, err := authorRecordDigest(row)
+					if err != nil {
+						t.Fatal(err)
+					}
+					writes = append(writes, AuthorReleaseWrite{Before: before, After: after, OriginalRows: []authorReleaseOrigin{{Owned: true, Record: previous}}})
+				}
+				previous = row
+			}
+			var current []AuthorRecord
+			for _, title := range order {
+				current = append(current, rows[title])
+			}
+			body, err := EncodeAuthors(current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.Seed("authors", string(body))
+			if err := authors.RestoreLatestRelease(t.Context(), "A", writes); err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.Get(t.Context(), "authors")
+			if err != nil || strings.Count(string(got.Body), `"O"`) != 1 || strings.Count(string(got.Body), `"X"`) != len(order)-1 {
+				t.Fatal(err, string(got.Body))
+			}
+		})
+	}
+}

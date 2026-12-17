@@ -42,7 +42,6 @@ const requestIDPrefix = "request-id "
 type authorRestoreAttempt struct {
 	Results  []string
 	Revision string
-	ID       string
 	Author   string
 	Digests  []string
 	Aliases  []storage.AuthorReleaseAlias
@@ -55,8 +54,8 @@ type completedAuthorHistory struct {
 }
 
 type candidateState struct {
-	RestoreAttempt         *authorRestoreAttempt `json:",omitempty"`
-	ObservedUpcoming       map[string]bool       `json:",omitempty"`
+	RestoreAttempts        map[string]authorRestoreAttempt `json:",omitempty"`
+	ObservedUpcoming       map[string]bool                 `json:",omitempty"`
 	Seen                   map[string]bool
 	SeenAuthors            map[string]map[string]storage.SeenAuthorRelease `json:",omitempty"`
 	Pending                map[string]candidateWork
@@ -184,16 +183,16 @@ func (j *CandidateJournal) update(change func(*candidateState)) error {
 	return j.updateState(change)
 }
 
-func (j *CandidateJournal) confirmRestore() error {
+func (j *CandidateJournal) confirmRestore(id string) error {
 	j.previousRequest = candidateState{}
 	var confirmed candidateState
 	err := j.updateState(func(state *candidateState) {
-		attempt := state.RestoreAttempt
+		attempt := state.RestoreAttempts[id]
 		state.recordAuthorRestores(attempt.Author, attempt.Digests, "")
 		if len(attempt.Aliases) > 0 {
 			state.AuthorRestoreAliases[attempt.Author] = slices.Concat(state.AuthorRestoreAliases[attempt.Author], attempt.Aliases)
 		}
-		state.RestoreAttempt = nil
+		delete(state.RestoreAttempts, id)
 		confirmed = *state
 	})
 	if err != nil && j.path != "" {
@@ -205,7 +204,7 @@ func (j *CandidateJournal) confirmRestore() error {
 
 func (j *CandidateJournal) updateState(change func(*candidateState)) error {
 	state := candidateState{
-		RestoreAttempt:   j.state.RestoreAttempt,
+		RestoreAttempts:  maps.Clone(j.state.RestoreAttempts),
 		ObservedUpcoming: make(map[string]bool),
 		Seen:             make(map[string]bool), Pending: make(map[string]candidateWork), PaperMatches: make(map[string]paperMatch),
 		SeenAuthors:            make(map[string]map[string]storage.SeenAuthorRelease),
@@ -295,13 +294,19 @@ func (j *CandidateJournal) prepareRequest(ctx context.Context, change func(*cand
 	if _, err := j.write(j.path+".before-request", previous); err != nil {
 		return fmt.Errorf("prepare journal recovery before request: %w", err)
 	}
-	if err := j.updateState(change); err != nil {
+	requestID := rand.Text()
+	if err := j.updateState(func(state *candidateState) {
+		change(state)
+		if marker == authorRequestArmed {
+			state.AuthorAcknowledgement = "pending:" + requestID
+		}
+	}); err != nil {
 		return errors.Join(err, j.abortBeforeRequest())
 	}
 	if err := ctx.Err(); err != nil {
 		return errors.Join(err, j.abortBeforeRequest())
 	}
-	if err := j.armBeforeRequest(previous, marker); err != nil {
+	if err := j.armBeforeRequest(previous, requestID, marker); err != nil {
 		return errors.Join(err, j.abortBeforeRequest())
 	}
 	if err := ctx.Err(); err != nil {
@@ -320,8 +325,7 @@ func (j *CandidateJournal) abortBeforeRequest() error {
 	return j.recoverBeforeRequest()
 }
 
-func (j *CandidateJournal) armBeforeRequest(previous candidateState, marker string) error {
-	requestID := rand.Text()
+func (j *CandidateJournal) armBeforeRequest(previous candidateState, requestID, marker string) error {
 	if err := j.publishRequestMarker(previous, requestID, marker); err != nil {
 		return err
 	}
@@ -413,16 +417,31 @@ func (j *CandidateJournal) confirmAuthorRequest(encoded []byte, requestID string
 		return err
 	}
 	if err := j.syncDir(filepath.Dir(j.path)); err != nil {
+		if openErr == nil {
+			offset := int64(len(encoded) + len(requestIDPrefix) + len(requestID) + 2)
+			if _, openErr = original.WriteAt([]byte(authorRequestOwned), offset); openErr == nil {
+				openErr = j.syncRequest(original)
+			}
+		}
 		if openErr != nil {
-			return errors.Join(err, openErr)
+			return errors.Join(err, openErr, j.syncAuthorAcknowledgement(requestID))
 		}
-		offset := int64(len(encoded) + len(requestIDPrefix) + len(requestID) + 2)
-		if _, writeErr := original.WriteAt([]byte(authorRequestOwned), offset); writeErr != nil {
-			return errors.Join(err, writeErr)
-		}
-		return errors.Join(err, j.syncRequest(original))
+		return err
 	}
 	return nil
+}
+
+func (j *CandidateJournal) syncAuthorAcknowledgement(requestID string) error {
+	data, err := os.ReadFile(j.path)
+	if err != nil {
+		return err
+	}
+	prefix := `"AuthorAcknowledgement":"`
+	offset := bytes.LastIndex(data, []byte(prefix+"pending:"+requestID+`"`))
+	if offset < 0 {
+		return errors.New("author acknowledgement does not match pending request")
+	}
+	return j.writeRequestMarker(j.path, int64(offset+len(prefix)), "success")
 }
 
 func (j *CandidateJournal) recoverBeforeRequest() error {
@@ -471,7 +490,7 @@ func (j *CandidateJournal) recoverBeforeRequest() error {
 		if err != nil {
 			return fmt.Errorf("read author acknowledgement: %w", err)
 		}
-		if state.AuthorAcknowledgement == requestID {
+		if state.AuthorAcknowledgement == requestID || state.AuthorAcknowledgement == "success:"+requestID {
 			status = authorRequestOwned
 		}
 	}

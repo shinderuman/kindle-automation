@@ -358,9 +358,11 @@ type SeenAuthorRelease struct {
 }
 
 type AuthorReleaseUpdate struct {
+	Reconcile    func(AuthorRestoreSnapshot) (map[string]string, AuthorReleaseAliases, error)
 	ObserveOnly  bool
 	Seen         *SeenAuthorRelease
 	Matched      *[]string
+	Preserved    *[]string
 	SearchCard   bool
 	History      []AuthorReleaseWrite
 	OtherWorks   [][]AuthorReleaseWrite
@@ -422,16 +424,24 @@ func (s *AuthorFileStore) ApplyAuthorRelease(ctx context.Context, authorName str
 	}
 	otherHistory := slices.Concat(update.OtherWorks...)
 	var protectedRows []string
-	if seen := update.Seen; seen != nil && seen.Version.Date.Equal(release.Date) && seen.Version.Title == release.Title {
+	var rename bool
+	if seen := update.Seen; seen != nil && seen.Version.Date.Equal(release.Date) {
 		protectedRows = seen.Before
+		rename = seen.Version.Title != release.Title
 	}
 	history := indexAuthorWrites(append(update.OtherWorks, update.History))
-	previous := history.unrestoredAncestors(update.Consumed, update.Aliases)
 	var changed bool
 	var exists bool
 	var writes []AuthorReleaseWrite
 	var allowed, observed map[string]int
 	err := mutateAuthors(ctx, s.store, s.key, defaultMergeRetries, func(records []AuthorRecord, obj Object) ([]AuthorRecord, error) {
+		if update.Reconcile != nil {
+			var err error
+			update.Consumed, update.Aliases, err = update.Reconcile(authorRestoreSnapshot(obj))
+			if err != nil {
+				return nil, err
+			}
+		}
 		if update.ObserveOnly {
 			counts, err := authorRowCounts(records, authorName)
 			if update.Observed != nil {
@@ -453,7 +463,7 @@ func (s *AuthorFileStore) ApplyAuthorRelease(ctx context.Context, authorName str
 		if err != nil {
 			return nil, err
 		}
-		maps.Copy(protected, previous)
+		maps.Copy(protected, history.unrestoredAncestors(update.Consumed, update.Aliases))
 		covered := maps.Clone(protected)
 		for _, alias := range update.Aliases {
 			protected[alias.Write.After] = true
@@ -463,6 +473,9 @@ func (s *AuthorFileStore) ApplyAuthorRelease(ctx context.Context, authorName str
 		}
 		for digest := range otherAliases {
 			protected[digest] = true
+		}
+		if update.Preserved != nil {
+			*update.Preserved = nil
 		}
 		changed, exists = false, false
 		writes = nil
@@ -484,12 +497,18 @@ func (s *AuthorFileStore) ApplyAuthorRelease(ctx context.Context, authorName str
 					return nil, err
 				}
 				observed[digest]++
-				if slices.Contains(protectedRows, digest) || covered[digest] && len(aliases[digest]) == 0 && len(otherAliases[digest]) == 0 {
+				_, written := otherWorks[digest]
+				preserve := rename && !written && len(otherAliases[digest]) == 0 && !history.returned[digest] &&
+					!sameAuthorReleaseBook(r.Author.LatestReleaseURL, release.URL) && !update.restored(r)
+				if preserve && update.Preserved != nil {
+					*update.Preserved = append(*update.Preserved, digest)
+				}
+				if preserve || slices.Contains(protectedRows, digest) || covered[digest] && len(aliases[digest]) == 0 && len(otherAliases[digest]) == 0 {
 					rows = append(rows, authorReleaseRow{record: r, noMerge: true})
 					continue
 				}
 				if update.BaselineRows != nil && len(update.History) == 0 && observed[digest] > update.BaselineRows[digest] {
-					if _, written := otherWorks[digest]; ((!written && !history.returned[digest]) || observed[digest] > 1) && len(otherAliases[digest]) == 0 {
+					if ((!written && !history.returned[digest]) || observed[digest] > 1) && len(otherAliases[digest]) == 0 {
 						rows = append(rows, authorReleaseRow{record: r, noMerge: true})
 						continue
 					}
@@ -678,11 +697,12 @@ func planAuthorRelease(record AuthorRecord, release AuthorRelease, plan AuthorRe
 			update = update || sameBook && !release.matches(record.Author)
 		case !written && sameBook && (plan.BaselineRows[digest] > 0 || plan.Seen != nil):
 			title := record.Author.LatestReleaseTitle
-			matchingTitle := title == release.Title || plan.Baseline != nil && title == plan.Baseline.Title ||
-				plan.Seen != nil && slices.Contains(plan.Seen.Matched, digest)
+			matched := plan.Seen != nil && slices.Contains(plan.Seen.Matched, digest)
+			matchingTitle := title == release.Title || plan.Baseline != nil && title == plan.Baseline.Title || matched
+			renamed := matched && release.Date.Equal(record.Author.LatestReleaseDate) && title != release.Title
 			matchingCard := plan.Baseline != nil && plan.Baseline.matches(record.Author)
 			update = (eligible || plan.BaselineRows == nil && len(plan.History) == 0) &&
-				(update && matchingTitle || matchingCard && !release.matches(record.Author))
+				(renamed || update && matchingTitle || matchingCard && !release.matches(record.Author))
 		case len(plan.History) > 0 || protected || otherSeparate:
 			update = update && (written || eligible)
 		}
@@ -893,7 +913,6 @@ func (s *AuthorFileStore) RestoreLatestRelease(ctx context.Context, author strin
 
 type AuthorReleaseRestore struct {
 	Retained  [][]AuthorReleaseWrite
-	RetryOnly bool
 	History   []AuthorReleaseWrite
 	Previous  map[string]string
 	Aliases   AuthorReleaseAliases
@@ -910,13 +929,12 @@ type authorRestorePlan struct {
 	aliases       []AuthorReleaseAlias
 }
 
-func (r AuthorReleaseRestore) plan(obj Object) authorRestorePlan {
+func (r AuthorReleaseRestore) plan() authorRestorePlan {
 	plan := authorRestorePlan{byDigest: make(map[string]AuthorReleaseWrite), aliasByDigest: make(map[string][]AuthorReleaseWrite),
 		rejected: make(map[string]bool), consumed: make(map[string]bool)}
-	revision := authorRestoreRevision(obj)
 	available := func(digest string) bool {
-		previous, attempted := r.Previous[digest]
-		return !attempted || previous != "" && previous == revision
+		_, attempted := r.Previous[digest]
+		return !attempted
 	}
 	availableHistory := make(map[string]AuthorReleaseWrite)
 	for _, write := range r.History {
@@ -1028,6 +1046,36 @@ func (index authorWriteIndex) ancestors(include func(string) bool) map[string]bo
 	return covered
 }
 
+func (plan authorRestorePlan) restoredPredecessors(records []AuthorRecord, author string, covered map[string]bool) (map[string]bool, error) {
+	plan.consumed = make(map[string]bool)
+	plan.aliasByDigest = maps.Clone(plan.aliasByDigest)
+	for _, record := range records {
+		if record.Author.Name != author {
+			continue
+		}
+		digest, err := authorRecordDigest(record)
+		if err != nil {
+			return nil, err
+		}
+		write, found := plan.byDigest[digest]
+		if aliases, split := plan.aliasByDigest[digest]; split {
+			if len(aliases) == 0 {
+				continue
+			}
+			write = aliases[0]
+			plan.aliasByDigest[digest] = aliases[1:]
+		} else if !found || covered[digest] {
+			continue
+		}
+		for _, origin := range write.OriginalRows {
+			if _, err := plan.restoreOrigin(origin, map[string]bool{digest: true}); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return plan.consumed, nil
+}
+
 func (s *AuthorFileStore) RestoreLatestReleaseWithReceipt(ctx context.Context, author string, restore AuthorReleaseRestore) error {
 	var plan authorRestorePlan
 	return mutateAuthors(ctx, s.store, s.key, defaultMergeRetries, func(records []AuthorRecord, obj Object) ([]AuthorRecord, error) {
@@ -1038,13 +1086,7 @@ func (s *AuthorFileStore) RestoreLatestReleaseWithReceipt(ctx context.Context, a
 				return nil, err
 			}
 		}
-		if restore.RetryOnly {
-			revision := authorRestoreRevision(obj)
-			if revision == "" || !slices.Contains(slices.Collect(maps.Values(restore.Previous)), revision) {
-				return nil, nil
-			}
-		}
-		plan = restore.plan(obj)
+		plan = restore.plan()
 		if len(plan.byDigest) == 0 && len(plan.aliasByDigest) == 0 {
 			return nil, nil
 		}
@@ -1054,6 +1096,10 @@ func (s *AuthorFileStore) RestoreLatestReleaseWithReceipt(ctx context.Context, a
 			return nil, err
 		}
 		maps.Copy(covered, retained.unrestoredAncestors(restore.Previous, restore.Aliases))
+		predecessors, err := plan.restoredPredecessors(records, author, covered)
+		if err != nil {
+			return nil, err
+		}
 		restored := false
 		next := make([]AuthorRecord, 0, len(records))
 		for _, record := range records {
@@ -1065,7 +1111,7 @@ func (s *AuthorFileStore) RestoreLatestReleaseWithReceipt(ctx context.Context, a
 			if err != nil {
 				return nil, err
 			}
-			if (covered[digest] || plan.consumed[digest]) && len(plan.aliasByDigest[digest]) == 0 {
+			if predecessors[digest] || (covered[digest] || plan.consumed[digest]) && len(plan.aliasByDigest[digest]) == 0 {
 				next = append(next, record)
 				continue
 			}
@@ -1114,14 +1160,6 @@ func (s *AuthorFileStore) RestoreStatus(ctx context.Context) (AuthorRestoreSnaps
 		return AuthorRestoreSnapshot{}, fmt.Errorf("verify restore of %s: %w", s.key, err)
 	}
 	return authorRestoreSnapshot(obj), nil
-}
-
-func (s *AuthorFileStore) RestoreRevision(ctx context.Context) (string, error) {
-	obj, err := s.store.Get(ctx, s.key)
-	if err != nil {
-		return "", fmt.Errorf("get %s: %w", s.key, err)
-	}
-	return authorRestoreRevision(obj), nil
 }
 
 func authorRestoreRevision(obj Object) string {
