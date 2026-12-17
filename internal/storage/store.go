@@ -9,6 +9,7 @@ type Object struct {
 	Body      []byte
 	ETag      string
 	VersionID string
+	RestoreID string
 }
 
 func (o Object) revision() string {
@@ -29,6 +30,7 @@ var ErrTargetChanged = errors.New("target changed")
 type PutOptions struct {
 	IfMatch     string
 	IfNoneMatch string
+	RestoreID   string
 }
 
 type ObjectStore interface {

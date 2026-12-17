@@ -72,7 +72,7 @@ type Runner struct {
 	now      func() time.Time
 }
 
-func LoadConfig(ctx context.Context, store storage.ObjectStore, key string, kind Kind, gistOnly bool) (config.CheckerConfigs, error) {
+func LoadConfig(ctx context.Context, store storage.ObjectStore, key string, kind Kind) (config.CheckerConfigs, error) {
 	var section string
 	switch kind {
 	case Sale:
@@ -88,8 +88,8 @@ func LoadConfig(ctx context.Context, store storage.ObjectStore, key string, kind
 	if err != nil {
 		return config.CheckerConfigs{}, fmt.Errorf("read %s: %w", key, err)
 	}
-	settings, err := config.DecodeCheckerConfigs(obj.Body, section, gistOnly)
-	if err == nil && !gistOnly && Enabled(settings, kind) {
+	settings, err := config.DecodeCheckerConfigs(obj.Body, section)
+	if err == nil && Enabled(settings, kind) {
 		err = settings.Validate(section)
 	}
 	return settings, err
@@ -112,16 +112,19 @@ func LoadKeywords(ctx context.Context, store storage.ObjectStore, key string) ([
 
 func New(store storage.ObjectStore, keys Keys, catalog Catalog, settings config.CheckerConfigs, keywords []string,
 	notifier Notifier, updater gist.GistUpdater, partnerTag string, logger *slog.Logger, journal *CandidateJournal) *Runner {
-	return &Runner{
+	runner := &Runner{
 		catalog: catalog, config: settings, keywords: keywords, tag: partnerTag, notify: notifier, gist: updater,
 		tracked:  storage.NewBookFileStore(store, keys.Unprocessed),
 		authors:  storage.NewAuthorFileStore(store, keys.Authors),
 		paper:    storage.NewBookFileStore(store, keys.Paper),
 		notified: storage.NewBookFileStore(store, keys.Notified),
 		upcoming: storage.NewBookFileStore(store, keys.Upcoming),
-		known:    storage.NewKnownStateQuerier(store, keys.Notified, keys.Upcoming, keys.Unprocessed, keys.Paper),
-		logger:   logger, now: time.Now, journal: journal,
+
+		logger: logger, now: time.Now, journal: journal,
 	}
+	runner.upcoming.Observe = runner.observeUpcoming
+	runner.known = storage.NewKnownStateQuerier(store, keys.Notified, runner.upcoming, keys.Unprocessed, keys.Paper)
+	return runner
 }
 
 func Enabled(settings config.CheckerConfigs, kind Kind) bool {
@@ -226,22 +229,6 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 	}
 	r.logger.Info("check_finished", "check", kind, "processed", handled)
 	return errors.Join(failures...)
-}
-
-func (r *Runner) RefreshGist(ctx context.Context, kind Kind) error {
-	if r.journal != nil {
-		unlock, err := r.journal.lock(ctx)
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		if kind == PaperToKindle {
-			if err := r.journal.load(); err != nil {
-				return err
-			}
-		}
-	}
-	return r.refreshGist(ctx, kind)
 }
 
 func (r *Runner) refreshGist(ctx context.Context, kind Kind) error {

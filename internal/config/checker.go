@@ -44,7 +44,7 @@ type gistSettings struct {
 	GistFilename string
 }
 
-func DecodeCheckerConfigs(data []byte, section string, gistOnly bool) (CheckerConfigs, error) {
+func DecodeCheckerConfigs(data []byte, section string) (CheckerConfigs, error) {
 	var fields struct {
 		SaleChecker, NewReleaseChecker, PaperToKindleChecker json.RawMessage
 	}
@@ -53,28 +53,19 @@ func DecodeCheckerConfigs(data []byte, section string, gistOnly bool) (CheckerCo
 	}
 	var result CheckerConfigs
 	var target any
-	var id, filename *string
 	var raw json.RawMessage
 	switch section {
 	case "SaleChecker":
-		target, id, filename = &result.SaleChecker, &result.SaleChecker.GistID, &result.SaleChecker.GistFilename
+		target = &result.SaleChecker
 		raw = fields.SaleChecker
 	case "NewReleaseChecker":
-		target, id, filename = &result.NewReleaseChecker, &result.NewReleaseChecker.GistID, &result.NewReleaseChecker.GistFilename
+		target = &result.NewReleaseChecker
 		raw = fields.NewReleaseChecker
 	case "PaperToKindleChecker":
-		target, id, filename = &result.PaperToKindleChecker, &result.PaperToKindleChecker.GistID, &result.PaperToKindleChecker.GistFilename
+		target = &result.PaperToKindleChecker
 		raw = fields.PaperToKindleChecker
 	default:
 		return CheckerConfigs{}, fmt.Errorf("%w: unknown section %s", ErrInvalidCheckerConfig, section)
-	}
-	if gistOnly {
-		var gist gistSettings
-		if err := decodeSection(raw, section, &gist); err != nil {
-			return CheckerConfigs{}, err
-		}
-		*id, *filename = gist.GistID, gist.GistFilename
-		return result, nil
 	}
 	var check struct{ Enabled bool }
 	if err := decodeSection(raw, section, &check); err != nil || !check.Enabled {

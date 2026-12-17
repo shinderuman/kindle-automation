@@ -29,6 +29,7 @@ func (r *Runner) rememberNotified(ctx context.Context) error {
 	}
 	return r.journal.update(func(state *candidateState) {
 		for _, asin := range newASINs {
+			delete(state.ObservedUpcoming, asin)
 			state.Seen[asin] = true
 		}
 	})
@@ -38,6 +39,10 @@ func (r *Runner) resumeCandidates(ctx context.Context, kind Kind, run *newReleas
 	resumedPaper := make(map[string]bool)
 	var failures []error
 	if kind == NewRelease {
+		if err := r.resolveAuthorRestore(ctx); err != nil {
+			return resumedPaper, []error{err}
+		}
+		run.completed = maps.Clone(r.journal.state.CompletedAuthorWrites)
 		for _, asin := range slices.Sorted(maps.Keys(r.journal.state.AuthorUpdates)) {
 			if ctx.Err() != nil {
 				return resumedPaper, failures
@@ -138,6 +143,15 @@ func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, r
 		r.logger.WarnContext(ctx, "candidate_notification_outcome_unknown", "asin", asin)
 		return r.finishCandidate(asin, true)
 	}
+	if resume && pending.Kind == PaperToKindle {
+		matched, err := r.resumeSavedPaperAlternative(ctx, pending)
+		if err != nil {
+			return err
+		}
+		if matched {
+			return r.finishCandidate(asin, false)
+		}
+	}
 	var trackedAuthor bool
 	if pending.Kind == NewRelease {
 		previous := pending.AuthorRelease
@@ -205,9 +219,11 @@ func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, r
 			if !pending.UpcomingSaved || !pending.matchesPaperDate(latest) {
 				return r.finishStaleCandidate(ctx, pending)
 			}
-			pending.Paper = &latest
-			if err := r.savePending(pending); err != nil {
-				return err
+			if pending.Notify {
+				pending.Paper = &latest
+				if err := r.savePending(pending); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -219,6 +235,9 @@ func (r *Runner) completeCandidate(ctx context.Context, pending candidateWork, r
 		return r.sendCandidate(ctx, pending)
 	}
 	if err := r.saveUpcoming(ctx, &pending); err != nil {
+		if errors.Is(err, errSavedAlternative) {
+			return r.finishCandidate(asin, false)
+		}
 		return err
 	}
 	upcoming, exists, err := r.upcoming.Record(ctx, asin)
@@ -279,6 +298,9 @@ func (r *Runner) reconcileCandidateAuthors(ctx context.Context, asin, queryAutho
 	if len(contributors) == 0 {
 		return nil
 	}
+	if err := r.resolveAuthorRestore(ctx); err != nil {
+		return err
+	}
 	previous := r.journal.state.RejectedContributors[asin]
 	rejected := make(map[string][]storage.AuthorReleaseWrite, len(previous))
 	for author, history := range previous {
@@ -306,7 +328,26 @@ func (r *Runner) reconcileCandidateAuthors(ctx context.Context, asin, queryAutho
 	if !maps.EqualFunc(previous, rejected, func(first, second []storage.AuthorReleaseWrite) bool {
 		return slices.EqualFunc(first, second, sameAuthorWrite)
 	}) {
+		var revision string
+		for author := range previous {
+			if _, denied := rejected[author]; denied || !hasPendingRestore(r.journal.state.ConsumedAuthorRestores[author]) {
+				continue
+			}
+			var err error
+			revision, err = r.authors.RestoreRevision(ctx)
+			if err != nil {
+				return err
+			}
+			break
+		}
 		if err := r.journal.update(func(state *candidateState) {
+			if revision != "" {
+				for author, history := range previous {
+					if _, denied := rejected[author]; !denied {
+						state.cancelUnappliedRestore(author, history, revision)
+					}
+				}
+			}
 			if len(rejected) == 0 {
 				delete(state.RejectedContributors, asin)
 			} else {
@@ -321,16 +362,182 @@ func (r *Runner) reconcileCandidateAuthors(ctx context.Context, asin, queryAutho
 			if authorMatches(author, contributors) {
 				continue
 			}
-			var history []storage.AuthorReleaseWrite
-			for _, key := range slices.Sorted(maps.Keys(r.journal.state.RejectedContributors)) {
-				history = append(history, r.journal.state.RejectedContributors[key][author]...)
+			if err := r.retryAuthorRestores(ctx, author); err != nil {
+				return err
 			}
-			if err := r.authors.RestoreLatestRelease(ctx, author, history); err != nil {
+			if err := r.restoreRejectedAuthor(ctx, author, false); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+const unconfirmedRestore = "unconfirmed"
+
+func hasPendingRestore(receipts map[string]string) bool {
+	for _, revision := range receipts {
+		if revision != "" && revision != unconfirmedRestore {
+			return true
+		}
+	}
+	return false
+}
+
+func (state *candidateState) cancelUnappliedRestore(author string, history []storage.AuthorReleaseWrite, revision string) {
+	used := maps.Clone(state.ConsumedAuthorRestores[author])
+	for _, write := range history {
+		if used[write.After] == revision {
+			delete(used, write.After)
+		}
+		for _, alias := range state.AuthorRestoreAliases[author] {
+			if alias.Predecessor == write.After && used[alias.Write.After] == revision {
+				delete(used, alias.Write.After)
+			}
+		}
+	}
+	if len(used) == 0 {
+		delete(state.ConsumedAuthorRestores, author)
+	} else {
+		state.ConsumedAuthorRestores[author] = used
+	}
+	if attempt := state.RestoreAttempt; attempt != nil && attempt.Author == author &&
+		!slices.ContainsFunc(attempt.Digests, func(digest string) bool { return used[digest] == attempt.Revision }) {
+		state.RestoreAttempt = nil
+	}
+}
+
+func (r *Runner) resolveAuthorRestore(ctx context.Context) error {
+	attempt := r.journal.state.RestoreAttempt
+	if attempt == nil {
+		return nil
+	}
+	snapshot, err := r.authors.RestoreStatus(ctx)
+	if err != nil {
+		return err
+	}
+	return r.reconcileAuthorRestore(ctx, attempt, snapshot)
+}
+
+func (r *Runner) reconcileAuthorRestore(ctx context.Context, attempt *authorRestoreAttempt, snapshot storage.AuthorRestoreSnapshot) error {
+	revision := snapshot.Revision
+	if snapshot.RestoreID != "" && snapshot.RestoreID == attempt.ID {
+		return r.journal.confirmRestore()
+	}
+	r.logger.WarnContext(ctx, "author_restore_unconfirmed", "author", attempt.Author)
+	if revision != "" && revision == attempt.Revision {
+		return nil
+	}
+	return r.journal.update(func(state *candidateState) {
+		state.recordAuthorRestores(attempt.Author, slices.Concat(attempt.Digests, attempt.Results), unconfirmedRestore)
+		state.RestoreAttempt = nil
+	})
+}
+
+func (r *Runner) retryAuthorRestores(ctx context.Context, except string) error {
+	if err := r.resolveAuthorRestore(ctx); err != nil {
+		return err
+	}
+	for _, author := range slices.Sorted(maps.Keys(r.journal.state.ConsumedAuthorRestores)) {
+		if author != except && hasPendingRestore(r.journal.state.ConsumedAuthorRestores[author]) {
+			if err := r.restoreRejectedAuthor(ctx, author, true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Runner) restoreRejectedAuthor(ctx context.Context, author string, retryOnly bool) error {
+	history := r.rejectedAuthorWrites(author)
+	if len(history) == 0 {
+		return nil
+	}
+	var retained [][]storage.AuthorReleaseWrite
+	for _, writes := range r.journal.state.CompletedAuthorWrites[author] {
+		retained = append(retained, writes.Writes)
+	}
+	for asin, pending := range r.journal.state.Pending {
+		if _, rejected := r.journal.state.RejectedContributors[asin][author]; !rejected {
+			retained = append(retained, pending.AuthorReleaseWrites[author])
+		}
+	}
+	return r.authors.RestoreLatestReleaseWithReceipt(ctx, author, storage.AuthorReleaseRestore{
+		Retained: retained, RetryOnly: retryOnly, History: history, Previous: r.journal.state.ConsumedAuthorRestores[author], Aliases: r.journal.state.AuthorRestoreAliases[author],
+		Reconcile: func(snapshot storage.AuthorRestoreSnapshot) (map[string]string, storage.AuthorReleaseAliases, error) {
+			if attempt := r.journal.state.RestoreAttempt; attempt != nil && attempt.Author == author {
+				if err := r.reconcileAuthorRestore(ctx, attempt, snapshot); err != nil {
+					return nil, nil, err
+				}
+			}
+			return r.journal.state.ConsumedAuthorRestores[author], r.journal.state.AuthorRestoreAliases[author], nil
+		},
+		Record: func(digests, results []string, aliases []storage.AuthorReleaseAlias, revision, requestID string) (func(error) error, error) {
+
+			if err := r.journal.updateBeforeRequest(ctx, func(state *candidateState) {
+				state.RestoreAttempt = &authorRestoreAttempt{ID: requestID, Author: author, Digests: digests, Results: results, Revision: revision, Aliases: aliases}
+				if revision == "" {
+					revision = unconfirmedRestore
+				}
+				state.recordAuthorRestores(author, digests, revision)
+			}); err != nil {
+				return nil, err
+			}
+			return func(putErr error) error {
+				switch {
+				case putErr == nil:
+					return r.journal.confirmRestore()
+				case errors.Is(putErr, storage.ErrPreconditionFailed), errors.Is(putErr, storage.ErrWriteRejected):
+					return r.journal.abortBeforeRequest()
+				}
+				return r.resolveAuthorRestore(ctx)
+			}, nil
+		},
+	})
+}
+
+func (r *Runner) rejectedAuthorWrites(author string) []storage.AuthorReleaseWrite {
+	var history []storage.AuthorReleaseWrite
+	for _, key := range slices.Sorted(maps.Keys(r.journal.state.RejectedContributors)) {
+		history = append(history, r.journal.state.RejectedContributors[key][author]...)
+	}
+	return history
+}
+
+func (state *candidateState) recordAuthorRestores(author string, digests []string, revision string) {
+	used := make(map[string]string, len(state.ConsumedAuthorRestores[author])+len(digests))
+	maps.Copy(used, state.ConsumedAuthorRestores[author])
+	for _, digest := range digests {
+		used[digest] = revision
+	}
+	state.ConsumedAuthorRestores[author] = used
+}
+
+func appendAuthorWrites(history, writes []storage.AuthorReleaseWrite) []storage.AuthorReleaseWrite {
+	for _, write := range writes {
+		if write.Before != write.After {
+			for i, previous := range history {
+				if slices.Contains(previous.Returned, write.Before) {
+					history[i].Returned = slices.DeleteFunc(slices.Clone(previous.Returned), func(digest string) bool { return digest == write.Before })
+				}
+				if previous.Superseded || previous.After != write.Before || previous.Separate != write.Separate {
+					continue
+				}
+				history[i].Superseded = true
+				history[i].Returned = write.Returned
+				if write.Separate {
+					break
+				}
+			}
+		}
+		if write.After == "" {
+			continue
+		}
+		if write.Separate || !slices.ContainsFunc(history, func(previous storage.AuthorReleaseWrite) bool { return sameAuthorWrite(previous, write) }) {
+			history = append(history, write)
+		}
+	}
+	return history
 }
 
 func sameAuthorWrite(first, second storage.AuthorReleaseWrite) bool {
@@ -435,31 +642,113 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 		}), nil
 	}
 	_, persisted := r.journal.state.Pending[pending.Kindle.Book.ASIN]
-	trackWrites := persisted && pending.canRefreshUpcoming()
+	trackWrites := persisted && pending.Kind == NewRelease
 	latest := release.latestRelease()
 	var tracked bool
 	for _, author := range authors {
+		if err := r.retryAuthorRestores(ctx, ""); err != nil {
+			return false, err
+		}
 		key := [2]string{pending.Kindle.Book.ASIN, author}
 		history := pending.AuthorReleaseWrites[author]
 		var baseline *storage.AuthorRelease
+		baselineRows := pending.AuthorObservations[author]
+		var observed map[string]int
+		var otherWorks [][]storage.AuthorReleaseWrite
+		var completed completedAuthorHistory
+		var observeOnly bool
+		var seenRelease *storage.SeenAuthorRelease
+		var matched []string
+		if prior, seen := r.journal.state.SeenAuthors[key[0]][author]; seen {
+			if persisted {
+				prior.Before = nil
+			}
+			seenRelease = &prior
+		}
 		if run != nil && !persisted {
+			var found bool
+			completed, found = r.journal.state.CompletedAuthorWrites[author][key[0]]
+			if !found {
+				completed, found = run.completed[author][key[0]]
+			}
+			if completed.Verified && !release.FromProduct {
+				run.handled[key] = handledAuthorRelease{release: release, history: completed.Writes, observed: completed.Observed}
+				continue
+			}
+			history, baselineRows = completed.Writes, completed.Observed
 			if handled, exists := run.handled[key]; exists {
 				history = handled.history
 				previous := handled.release.latestRelease()
 				baseline = &previous
+				baselineRows = handled.observed
+			}
+			observeOnly = seenRelease != nil && !release.FromProduct && !found && len(history) == 0
+		}
+		if run != nil && len(history) == 0 && baselineRows == nil {
+			observed = make(map[string]int)
+		}
+		hasAliases := len(r.journal.state.AuthorRestoreAliases[author]) > 0
+		if len(history) > 0 || persisted || hasAliases || baselineRows != nil || r.journal.state.tracksAuthor(author) {
+			byASIN := make(map[string][]storage.AuthorReleaseWrite)
+			if run != nil && !persisted {
+				for asin, entry := range run.completed[author] {
+					byASIN[asin] = entry.Writes
+				}
+			}
+			for asin, entry := range r.journal.state.CompletedAuthorWrites[author] {
+				byASIN[asin] = entry.Writes
+			}
+			if run != nil {
+				for otherKey, other := range run.handled {
+					if otherKey[1] == author && len(other.history) > 0 {
+						byASIN[otherKey[0]] = other.history
+					}
+				}
+			}
+			for asin, other := range r.journal.state.Pending {
+				if writes := other.AuthorReleaseWrites[author]; len(writes) > 0 {
+					byASIN[asin] = writes
+				}
+			}
+			for _, asin := range slices.Sorted(maps.Keys(byASIN)) {
+				if asin != key[0] {
+					otherWorks = append(otherWorks, byASIN[asin])
+				}
 			}
 		}
 		var recordWrites func([]storage.AuthorReleaseWrite) (func(error) error, error)
 		if trackWrites {
 			recordWrites = func(writes []storage.AuthorReleaseWrite) (func(error) error, error) {
 				previous := pending.AuthorReleaseWrites
+				consumed := r.journal.state.ConsumedAuthorRestores[author]
+				previousAliases := r.journal.state.AuthorRestoreAliases[author]
+				remainingAliases := slices.DeleteFunc(slices.Clone(previousAliases), func(alias storage.AuthorReleaseAlias) bool {
+					ownedByCandidate := slices.ContainsFunc(previous[author], func(write storage.AuthorReleaseWrite) bool {
+						return write.After == alias.Predecessor
+					})
+					return slices.ContainsFunc(writes, func(write storage.AuthorReleaseWrite) bool {
+						return write.After == alias.Predecessor || write.After == alias.Write.After ||
+							ownedByCandidate && write.Separate && write.Before == alias.Write.After
+					})
+				})
 				history := slices.Clone(previous[author])
+				reopened := false
 				for _, write := range writes {
-					if !slices.ContainsFunc(history, func(previous storage.AuthorReleaseWrite) bool { return sameAuthorWrite(previous, write) }) {
-						history = append(history, write)
+					if _, ok := consumed[write.After]; ok {
+						reopened = true
+						break
 					}
 				}
-				if len(history) == len(previous[author]) {
+				if reopened {
+					history = slices.DeleteFunc(history, func(previous storage.AuthorReleaseWrite) bool {
+						_, attempted := consumed[previous.After]
+						return attempted && slices.ContainsFunc(writes, func(write storage.AuthorReleaseWrite) bool {
+							return previous.After == write.After
+						})
+					})
+				}
+				history = appendAuthorWrites(history, writes)
+				if slices.EqualFunc(history, previous[author], sameAuthorWrite) && !reopened && len(remainingAliases) == len(previousAliases) {
 					return nil, nil
 				}
 				byAuthor := make(map[string][]storage.AuthorReleaseWrite, len(pending.AuthorReleaseWrites)+1)
@@ -467,8 +756,26 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 				byAuthor[author] = history
 				proposed := *pending
 				proposed.AuthorReleaseWrites = byAuthor
+				if baselineRows == nil && len(previous[author]) == 0 && len(observed) > 0 {
+					proposed.AuthorObservations = make(map[string]map[string]int)
+					maps.Copy(proposed.AuthorObservations, pending.AuthorObservations)
+					proposed.AuthorObservations[author] = maps.Clone(observed)
+				}
 				before := r.journal.state
-				if err := r.journal.prepareRequest(ctx, proposed.save, authorRequestArmed); err != nil {
+				if err := r.journal.prepareRequest(ctx, func(state *candidateState) {
+					proposed.save(state)
+					state.rememberAuthor(key[0], author, release, writes)
+					if len(remainingAliases) != len(previousAliases) {
+						state.AuthorRestoreAliases[author] = remainingAliases
+					}
+					if reopened {
+						used := maps.Clone(state.ConsumedAuthorRestores[author])
+						for _, write := range writes {
+							delete(used, write.After)
+						}
+						state.ConsumedAuthorRestores[author] = used
+					}
+				}, authorRequestArmed); err != nil {
 					r.journal.state = before
 					return nil, err
 				}
@@ -478,33 +785,105 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 					}
 					if putErr == nil {
 						pending.AuthorReleaseWrites = byAuthor
+						pending.AuthorObservations = proposed.AuthorObservations
 					}
 					return nil
 				}, nil
 			}
-		} else if run != nil && !persisted {
+		} else if run != nil {
 			recordWrites = func(writes []storage.AuthorReleaseWrite) (func(error) error, error) {
+				next := appendAuthorWrites(slices.Clone(history), writes)
+				track := r.journal.state.tracksAuthor(author)
+				persist := track || r.journal.state.Seen[key[0]]
+				before := r.journal.state
+				if persist {
+					if err := r.journal.prepareRequest(ctx, func(state *candidateState) {
+						rows := baselineRows
+						if rows == nil {
+							rows = maps.Clone(observed)
+						}
+						if track {
+							state.rememberCompletedAuthor(author, key[0], completedAuthorHistory{Writes: next, Observed: rows, Verified: release.FromProduct})
+						}
+						if state.Seen[key[0]] {
+							state.rememberAuthor(key[0], author, release, writes)
+						}
+					}, authorRequestArmed); err != nil {
+						r.journal.state = before
+						return nil, err
+					}
+				}
 				return func(putErr error) error {
+					if persist {
+						if err := r.journal.finishAuthorRequest(putErr, before); err != nil {
+							return err
+						}
+					}
 					if putErr == nil {
-						history = append(slices.Clone(history), writes...)
+						history = next
 					}
 					return nil
 				}, nil
 			}
 		}
-		_, exists, err := r.authors.ApplyLatestReleaseWithHistory(ctx, author, latest, history, baseline, recordWrites)
+		_, exists, err := r.authors.ApplyAuthorRelease(ctx, author, latest, storage.AuthorReleaseUpdate{
+			ObserveOnly: observeOnly, Seen: seenRelease, Matched: &matched,
+			SearchCard: !persisted && !release.FromProduct,
+			History:    history, OtherWorks: otherWorks, Baseline: baseline, BaselineRows: baselineRows, Observed: observed,
+			Consumed: r.journal.state.ConsumedAuthorRestores[author], Aliases: r.journal.state.AuthorRestoreAliases[author],
+			Rejected: r.rejectedAuthorWrites(author), RecordWrites: recordWrites,
+		})
 		if err != nil {
 			return false, err
 		}
 		tracked = tracked || exists
 		if run != nil {
-			if persisted {
+			if trackWrites {
 				history = pending.AuthorReleaseWrites[author]
 			}
-			run.handled[key] = handledAuthorRelease{release: release, history: history}
+			if baselineRows != nil {
+				observed = baselineRows
+			}
+			if persisted && len(history) == 0 && baselineRows == nil {
+				observations := make(map[string]map[string]int)
+				maps.Copy(observations, pending.AuthorObservations)
+				pending.AuthorObservations = observations
+				pending.AuthorObservations[author] = observed
+				if err := r.savePending(*pending); err != nil {
+					return false, err
+				}
+			}
+			if !observeOnly && exists && release.FromProduct {
+				entry := completedAuthorHistory{Writes: history, Observed: observed, Verified: release.FromProduct}
+				if err := r.journal.recordVerifiedAuthor(key[0], author, entry, matched); err != nil {
+					return false, err
+				}
+			}
+			run.handled[key] = handledAuthorRelease{release: release, history: history, observed: observed}
 		}
 	}
 	return tracked, nil
+}
+
+func (j *CandidateJournal) recordVerifiedAuthor(asin, author string, entry completedAuthorHistory, matched []string) error {
+	prior, checked := j.state.SeenAuthors[asin][author]
+	_, pending := j.state.Pending[asin]
+	remember := (j.state.Seen[asin] || pending && len(matched) > 0) && (!checked || slices.ContainsFunc(matched, func(id string) bool {
+		return !slices.Contains(prior.Matched, id)
+	}))
+	track := !pending && (len(entry.Writes) > 0 || len(entry.Observed) > 0) &&
+		j.state.tracksAuthor(author) && !j.state.CompletedAuthorWrites[author][asin].Verified
+	if !remember && !track {
+		return nil
+	}
+	return j.update(func(state *candidateState) {
+		if remember {
+			state.rememberAuthor(asin, author, candidateAuthorRelease{}, nil, matched...)
+		}
+		if track {
+			state.rememberCompletedAuthor(author, asin, entry)
+		}
+	})
 }
 
 func (release candidateAuthorRelease) latestRelease() storage.AuthorRelease {
@@ -526,8 +905,13 @@ func (r *Runner) updatePaperAuthors(ctx context.Context, pending candidateWork, 
 }
 
 func (r *Runner) finishStaleCandidate(ctx context.Context, pending candidateWork) error {
+	if pending.canRefreshUpcoming() && len(pending.AuthorReleaseWrites) > 0 {
+		if err := r.retryAuthorRestores(ctx, ""); err != nil {
+			return err
+		}
+	}
 	asin := pending.Kindle.Book.ASIN
-	seen := pending.UpcomingSaved
+	seen := pending.UpcomingSaved || r.journal.state.Seen[asin]
 	if !seen && pending.UpcomingRevision != "" {
 		_, exists, err := r.upcoming.Record(ctx, asin)
 		if err != nil {
@@ -540,6 +924,30 @@ func (r *Runner) finishStaleCandidate(ctx context.Context, pending candidateWork
 	}
 	return r.finishCandidate(asin, seen)
 }
+
+func (r *Runner) observeUpcoming(records []storage.BookRecord) error {
+	if r.journal == nil {
+		return nil
+	}
+	var observed []string
+	for _, record := range records {
+		asin := record.Book.ASIN
+		if asin != "" && !r.journal.state.Seen[asin] && !r.journal.state.ObservedUpcoming[asin] {
+			observed = append(observed, asin)
+		}
+	}
+	if len(observed) == 0 {
+		return nil
+	}
+	return r.journal.update(func(state *candidateState) {
+		for _, asin := range observed {
+			state.ObservedUpcoming[asin] = true
+		}
+	})
+}
+
+var errSavedAlternative = errors.New("saved paper alternative selected")
+var errUpcomingObserved = errors.New("upcoming entry already observed")
 
 func (r *Runner) saveUpcoming(ctx context.Context, pending *candidateWork) error {
 	if pending.UpcomingSaved {
@@ -555,6 +963,9 @@ func (r *Runner) saveUpcoming(ctx context.Context, pending *candidateWork) error
 		pending.Notify = pending.Notify && pending.UpcomingRevision != "" && current.Matches(pending.Kindle)
 		return r.savePending(*pending)
 	}
+	if r.journal.state.Seen[asin] || r.journal.state.ObservedUpcoming[asin] {
+		return nil
+	}
 	if pending.UpcomingRevision != "" {
 		return fmt.Errorf("cannot verify prior Upcoming write for %s", asin)
 	}
@@ -562,6 +973,18 @@ func (r *Runner) saveUpcoming(ctx context.Context, pending *candidateWork) error
 	inserted, putErr := r.upcoming.InsertIfMissingWithWrite(ctx, pending.Kindle.Book, func(revision string, put func() error) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if len(pending.PaperAlternatives) > 0 {
+			matched, err := r.resumeSavedPaperAlternative(ctx, *pending)
+			if err != nil {
+				return err
+			}
+			if matched {
+				return errSavedAlternative
+			}
+		}
+		if r.journal.state.Seen[asin] || r.journal.state.ObservedUpcoming[asin] {
+			return errUpcomingObserved
 		}
 		pending.UpcomingRevision = revision
 		if err := r.journal.updateBeforeRequest(ctx, pending.save); err != nil {
@@ -583,7 +1006,9 @@ func (r *Runner) saveUpcoming(ctx context.Context, pending *candidateWork) error
 		}
 		return err
 	})
-	if putErr != nil {
+	if errors.Is(putErr, errUpcomingObserved) {
+		inserted = false
+	} else if putErr != nil {
 		if !writeAttempted || pending.UpcomingRevision == "" {
 			return putErr
 		}
@@ -602,6 +1027,52 @@ func (r *Runner) saveUpcoming(ctx context.Context, pending *candidateWork) error
 	return r.savePending(*pending)
 }
 
+func (state *candidateState) tracksAuthor(author string) bool {
+	for _, other := range state.Pending {
+		if len(other.AuthorReleaseWrites[author]) > 0 || other.AuthorObservations[author] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (state *candidateState) rememberCompletedAuthor(author, asin string, entry completedAuthorHistory) {
+	completed := make(map[string]completedAuthorHistory, len(state.CompletedAuthorWrites[author])+1)
+	maps.Copy(completed, state.CompletedAuthorWrites[author])
+	completed[asin] = entry
+	state.CompletedAuthorWrites[author] = completed
+}
+
+func (state *candidateState) rememberAuthor(asin, author string, release candidateAuthorRelease, writes []storage.AuthorReleaseWrite, matched ...string) {
+	authors := make(map[string]storage.SeenAuthorRelease, len(state.SeenAuthors[asin])+1)
+	maps.Copy(authors, state.SeenAuthors[asin])
+	applied := authors[author]
+	applied.Before = slices.Clone(applied.Before)
+	applied.Matched = slices.Clone(applied.Matched)
+	for _, write := range writes {
+		if len(write.Returned) > 0 {
+			applied.Before = slices.DeleteFunc(applied.Before, func(digest string) bool {
+				return slices.Contains(write.Returned, digest)
+			})
+		}
+		if write.After == "" {
+			continue
+		}
+		applied.Version = release.latestRelease()
+		matched = append(matched, write.After)
+		if !slices.Contains(applied.Before, write.Before) {
+			applied.Before = append(applied.Before, write.Before)
+		}
+	}
+	for _, id := range matched {
+		if !slices.Contains(applied.Matched, id) {
+			applied.Matched = append(applied.Matched, id)
+		}
+	}
+	authors[author] = applied
+	state.SeenAuthors[asin] = authors
+}
+
 func (r *Runner) finishCandidate(asin string, seen bool) error {
 	return r.journal.update(func(state *candidateState) {
 		pending, exists := state.Pending[asin]
@@ -610,10 +1081,38 @@ func (r *Runner) finishCandidate(asin string, seen bool) error {
 			state.AuthorUpdates[asin] = pending
 		}
 		delete(state.Pending, asin)
+		if !seen {
+			delete(state.SeenAuthors, asin)
+		}
+		authors := make(map[string]bool)
 		for author := range pending.AuthorReleaseWrites {
-			if !slices.ContainsFunc(slices.Collect(maps.Values(state.Pending)), func(other candidateWork) bool {
-				return len(other.AuthorReleaseWrites[author]) > 0
-			}) {
+			authors[author] = true
+		}
+		for author := range pending.AuthorObservations {
+			authors[author] = true
+		}
+		for author := range authors {
+			writes := pending.AuthorReleaseWrites[author]
+			_, rejected := state.RejectedContributors[asin][author]
+			remember := seen && !rejected && (len(writes) > 0 || pending.authorRelease().FromProduct)
+			if _, recorded := state.SeenAuthors[asin][author]; recorded && rejected {
+				remaining := maps.Clone(state.SeenAuthors[asin])
+				delete(remaining, author)
+				state.SeenAuthors[asin] = remaining
+			} else if remember && !recorded {
+				state.rememberAuthor(asin, author, candidateAuthorRelease{}, nil)
+			}
+			if state.tracksAuthor(author) {
+				if remember {
+					state.rememberCompletedAuthor(author, asin, completedAuthorHistory{Writes: writes, Observed: pending.AuthorObservations[author], Verified: pending.authorRelease().FromProduct})
+				}
+			} else {
+				delete(state.CompletedAuthorWrites, author)
+				delete(state.ConsumedAuthorRestores, author)
+				delete(state.AuthorRestoreAliases, author)
+				if attempt := state.RestoreAttempt; attempt != nil && attempt.Author == author {
+					state.RestoreAttempt = nil
+				}
 				for rejectedASIN, rejected := range state.RejectedContributors {
 					if len(rejected[author]) > 0 {
 						remaining := maps.Clone(rejected)
@@ -624,6 +1123,7 @@ func (r *Runner) finishCandidate(asin string, seen bool) error {
 			}
 		}
 		if seen {
+			delete(state.ObservedUpcoming, asin)
 			state.Seen[asin] = true
 		}
 	})

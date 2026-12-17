@@ -23,14 +23,16 @@ var (
 )
 
 type newReleaseRun struct {
+	completed    map[string]map[string]completedAuthorHistory
 	excluded     map[string]bool
 	handled      map[[2]string]handledAuthorRelease
 	contributors map[string][]string
 }
 
 type handledAuthorRelease struct {
-	release candidateAuthorRelease
-	history []storage.AuthorReleaseWrite
+	release  candidateAuthorRelease
+	history  []storage.AuthorReleaseWrite
+	observed map[string]int
 }
 
 func newReleaseChecks() *newReleaseRun {
@@ -44,7 +46,7 @@ func (run *newReleaseRun) protectCandidateAuthors(pending candidateWork) {
 	for _, author := range pending.authors() {
 		key := [2]string{pending.Kindle.Book.ASIN, author}
 		if _, handled := run.handled[key]; !handled {
-			run.handled[key] = handledAuthorRelease{release: pending.authorRelease(), history: pending.AuthorReleaseWrites[author]}
+			run.handled[key] = handledAuthorRelease{release: pending.authorRelease(), history: pending.AuthorReleaseWrites[author], observed: pending.AuthorObservations[author]}
 		}
 	}
 }
@@ -56,7 +58,7 @@ func (run *newReleaseRun) skipAuthorUpdate(asin, author string, release candidat
 	}
 	previous := handled.release
 	return !release.FromProduct ||
-		(previous.Date.Equal(release.Date) && previous.Title == release.Title && previous.URL == release.URL)
+		(previous.FromProduct && previous.Date.Equal(release.Date) && previous.Title == release.Title && previous.URL == release.URL)
 }
 
 func (r *Runner) checkAuthor(ctx context.Context, author string, trackedAuthors []string, run *newReleaseRun) error {

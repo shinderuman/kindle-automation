@@ -291,6 +291,27 @@ func TestAuthorFileStore_UpdateLatestRelease(t *testing.T) {
 	}
 }
 
+func TestAuthorReturnsFollowEachRowsOwnRestoreHistory(t *testing.T) {
+	index := indexAuthorWrites([][]AuthorReleaseWrite{
+		{
+			{Before: "old", After: "x20", Superseded: true},
+			{Before: "x20", After: "x23"},
+			{Before: "other", After: "other20", Superseded: true},
+			{Before: "other20", After: "other23"},
+		},
+		{
+			{Before: "old", After: "y21", Superseded: true, Returned: []string{"old"}},
+			{Before: "other", After: "another21", Superseded: true, Returned: []string{"other"}},
+		},
+	})
+	if got := index.unrestoredAncestors(map[string]string{"x23": ""}, nil); got["old"] || !got["other"] {
+		t.Fatal(got)
+	}
+	if got := index.unrestoredAncestors(map[string]string{"x23": "unconfirmed"}, nil); !got["old"] || !got["other"] {
+		t.Fatal(got)
+	}
+}
+
 func TestAuthorReleaseHistoryHandlesUnchangedAndLegacyRowsDuringMerge(t *testing.T) {
 	for _, mode := range []string{"unchanged release", "unchanged digest", "legacy history"} {
 		legacy := mode == "legacy history"
@@ -304,11 +325,11 @@ func TestAuthorReleaseHistoryHandlesUnchangedAndLegacyRowsDuringMerge(t *testing
 			var history []AuthorReleaseWrite
 			apply := func(release AuthorRelease) {
 				t.Helper()
-				if _, _, err := authors.ApplyLatestReleaseWithHistory(t.Context(), "作者", release, history, nil,
-					func(writes []AuthorReleaseWrite) (func(error) error, error) {
+				if _, _, err := authors.ApplyAuthorRelease(t.Context(), "作者", release, AuthorReleaseUpdate{History: history,
+					RecordWrites: func(writes []AuthorReleaseWrite) (func(error) error, error) {
 						history = append(history, writes...)
 						return nil, nil
-					}); err != nil {
+					}}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -386,11 +407,11 @@ func TestAuthorRestoreLeavesOtherAuthorsRowsSeparate(t *testing.T) {
 	]`)
 	authors := NewAuthorFileStore(store, key)
 	var history []AuthorReleaseWrite
-	if _, _, err := authors.ApplyLatestReleaseWithHistory(t.Context(), "A",
-		AuthorRelease{Date: futureRelease, Title: "候補"}, nil, nil, func(writes []AuthorReleaseWrite) (func(error) error, error) {
+	if _, _, err := authors.ApplyAuthorRelease(t.Context(), "A",
+		AuthorRelease{Date: futureRelease, Title: "候補"}, AuthorReleaseUpdate{RecordWrites: func(writes []AuthorReleaseWrite) (func(error) error, error) {
 			history = append(history, writes...)
 			return nil, nil
-		}); err != nil {
+		}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := authors.RestoreLatestRelease(t.Context(), "A", history); err != nil {
@@ -423,11 +444,11 @@ func TestAuthorRestoreKeepsAnExactManualCopy(t *testing.T) {
 			var history []AuthorReleaseWrite
 			apply := func() {
 				t.Helper()
-				if _, _, err := authors.ApplyLatestReleaseWithHistory(t.Context(), "作者", release, history, nil,
-					func(writes []AuthorReleaseWrite) (func(error) error, error) {
+				if _, _, err := authors.ApplyAuthorRelease(t.Context(), "作者", release, AuthorReleaseUpdate{History: history,
+					RecordWrites: func(writes []AuthorReleaseWrite) (func(error) error, error) {
 						history = append(history, writes...)
 						return nil, nil
-					}); err != nil {
+					}}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -621,7 +642,7 @@ func TestKnownStateQuerier(t *testing.T) {
 	seedBook(store, "paper", book.KindleBook{ASIN: "B0PAPER001"})
 	store.Seed("unprocessed", `[]`)
 
-	q := NewKnownStateQuerier(store, "notified", "upcoming", "unprocessed", "paper")
+	q := NewKnownStateQuerier(store, "notified", NewBookFileStore(store, "upcoming"), "unprocessed", "paper")
 	state, err := q.KnownState(context.Background(), "B0KINDLE01", "B0PAPER001")
 	if err != nil {
 		t.Fatalf("KnownState: %v", err)
@@ -629,11 +650,11 @@ func TestKnownStateQuerier(t *testing.T) {
 	if !state.NotifiedExists {
 		t.Errorf("NotifiedExists = false, want true")
 	}
-	if !state.UpcomingExists {
-		t.Errorf("UpcomingExists = false, want true")
+	if state.Upcoming == nil || state.Upcoming.ASIN != "B0KINDLE01" {
+		t.Errorf("unexpected Upcoming record: %+v", state.Upcoming)
 	}
-	if state.UnprocessedExists {
-		t.Errorf("UnprocessedExists = true, want false")
+	if state.Unprocessed != nil {
+		t.Errorf("unexpected Unprocessed record: %+v", state.Unprocessed)
 	}
 	if !state.PaperBookExists {
 		t.Errorf("PaperBookExists = false, want true")
@@ -645,7 +666,7 @@ func TestKnownStateQuerier_MissingObjectErrors(t *testing.T) {
 	seedBook(store, "notified", book.KindleBook{ASIN: "B0KINDLE01"})
 	seedBook(store, "upcoming", book.KindleBook{ASIN: "B0KINDLE01"})
 	seedBook(store, "paper", book.KindleBook{ASIN: "B0PAPER001"})
-	q := NewKnownStateQuerier(store, "notified", "upcoming", "unprocessed", "paper")
+	q := NewKnownStateQuerier(store, "notified", NewBookFileStore(store, "upcoming"), "unprocessed", "paper")
 	if _, err := q.KnownState(context.Background(), "B0KINDLE01", "B0PAPER001"); !errors.Is(err, ErrObjectNotFound) {
 		t.Fatalf("err = %v, want wrap of ErrObjectNotFound (object 欠落は error)", err)
 	}

@@ -46,6 +46,8 @@ func NewS3Store(client *s3.Client, bucket string) *S3Store {
 	return &S3Store{client: client, bucket: bucket}
 }
 
+const restoreMetadataKey = "kindle-author-restore"
+
 func (s *S3Store) Get(ctx context.Context, key string) (Object, error) {
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
@@ -68,7 +70,7 @@ func (s *S3Store) Get(ctx context.Context, key string) (Object, error) {
 	if out.ETag != nil {
 		etag = *out.ETag
 	}
-	return Object{Body: body, ETag: etag, VersionID: aws.ToString(out.VersionId)}, nil
+	return Object{RestoreID: out.Metadata[restoreMetadataKey], Body: body, ETag: etag, VersionID: aws.ToString(out.VersionId)}, nil
 }
 
 func (s *S3Store) Put(ctx context.Context, key string, body []byte, opts PutOptions) error {
@@ -79,6 +81,9 @@ func (s *S3Store) Put(ctx context.Context, key string, body []byte, opts PutOpti
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(key),
 		Body:   bytes.NewReader(body),
+	}
+	if opts.RestoreID != "" {
+		input.Metadata = map[string]string{restoreMetadataKey: opts.RestoreID}
 	}
 	if opts.IfMatch != "" {
 		input.IfMatch = aws.String(opts.IfMatch)

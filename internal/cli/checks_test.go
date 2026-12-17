@@ -91,38 +91,6 @@ func TestSaleCommandLoadsDotEnvAndRunsCheck(t *testing.T) {
 	}
 }
 
-func TestGistCommandRunsWithoutNotificationConfiguration(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
-	t.Setenv("HOME", dir)
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	if err := os.WriteFile(".env", []byte(baseEnv), 0600); err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewMemStore()
-	keys := checks.ObjectKeys()
-	store.Seed(keys.CheckerConfig, `{"NewReleaseChecker":{"Enabled":false,"GistID":"authors","GistFilename":"authors.md"}}`)
-	store.Seed(keys.Authors, `[{"Name":"試験作者"}]`)
-	updates := 0
-	cli := commands{services: checkServices{
-		openStore: func(context.Context, map[string]string) (storage.ObjectStore, error) { return store, nil },
-		newGist: func(string) gist.GistUpdater {
-			return stubGist(func(_ context.Context, id, file, content string) error {
-				updates++
-				if id != "authors" || file != "authors.md" || !strings.Contains(content, "試験作者") {
-					t.Fatalf("unexpected Gist update: %s/%s %s", id, file, content)
-				}
-				return nil
-			})
-		},
-	}}
-	var stdout, stderr bytes.Buffer
-	code := cli.run(t.Context(), []string{"gist", "new-release"}, &stdout, &stderr)
-	if code != 0 || stderr.Len() != 0 || updates != 1 {
-		t.Fatalf("exit=%d updates=%d stdout=%q stderr=%q", code, updates, stdout.String(), stderr.String())
-	}
-}
-
 func TestCheckFailsBeforeOpeningStoreWithInvalidDotEnv(t *testing.T) {
 	for _, tt := range []struct {
 		name   string

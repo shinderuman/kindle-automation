@@ -168,3 +168,35 @@ func TestS3PUTCredentialFailureIsDefiniteRejection(t *testing.T) {
 		t.Fatalf("put error=%v", err)
 	}
 }
+
+func TestS3AuthorRestoreIDRoundTrip(t *testing.T) {
+	const id = "restore-test"
+	const key = "authors.json"
+	var saved string
+	client := s3.NewFromConfig(aws.Config{
+		Region: "ap-northeast-1", Credentials: aws.AnonymousCredentials{},
+		HTTPClient: s3Doer(func(r *http.Request) (*http.Response, error) {
+			headers := make(http.Header)
+			switch r.Method {
+			case http.MethodPut:
+				saved = r.Header.Get("X-Amz-Meta-Kindle-Author-Restore")
+				if saved != id || r.Header.Get("If-Match") != `"previous"` {
+					t.Fatalf("restore ID=%q If-Match=%q", saved, r.Header.Get("If-Match"))
+				}
+			case http.MethodGet:
+				headers.Set("X-Amz-Meta-Kindle-Author-Restore", saved)
+			default:
+				t.Fatalf("unexpected request %s", r.Method)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: headers, Body: io.NopCloser(strings.NewReader("[]")), Request: r}, nil
+		}),
+	}, func(o *s3.Options) { o.UsePathStyle = true })
+	store := NewS3Store(client, "test-bucket")
+	if err := store.Put(t.Context(), key, []byte("[]"), PutOptions{IfMatch: `"previous"`, RestoreID: id}); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := store.Get(t.Context(), key)
+	if err != nil || obj.RestoreID != id || string(obj.Body) != "[]" {
+		t.Fatalf("restore=%q body=%s error=%v", obj.RestoreID, obj.Body, err)
+	}
+}

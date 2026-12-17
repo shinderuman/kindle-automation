@@ -70,7 +70,7 @@ func mutateBooksReturningBody(ctx context.Context, store ObjectStore, key string
 			}
 		}
 		if err != nil {
-			if errors.Is(err, ErrPreconditionFailed) && attempt < maxRetry {
+			if errors.Is(putErr, ErrPreconditionFailed) && errors.Is(err, ErrPreconditionFailed) && attempt < maxRetry {
 				lastErr = err
 				continue
 			}

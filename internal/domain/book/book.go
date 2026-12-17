@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-var amazonBookPath = regexp.MustCompile(`/(?:dp|gp/product|kindle-dbs/product)/([A-Z0-9]{10})(?:/|$)`)
+var amazonBookPath = regexp.MustCompile(`/(?:dp|gp/aw/d|gp/product|kindle-dbs/product)/([A-Z0-9]{10})(?:/|$)`)
 
 type Price struct {
 	yen   float64

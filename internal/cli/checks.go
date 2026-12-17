@@ -28,16 +28,11 @@ type checkServices struct {
 	newNotifier func(map[string]string, *slog.Logger) checks.Notifier
 }
 
-func (c commands) runChecks(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) != 2 {
-		fmt.Fprintln(stderr, usage)
-		return 2
-	}
-	kind := checks.Kind(args[1])
+func (c commands) runCheck(ctx context.Context, kind checks.Kind, stdout, stderr io.Writer) int {
 	switch kind {
 	case checks.Sale, checks.NewRelease, checks.PaperToKindle:
 	default:
-		fmt.Fprintf(stderr, "usage: kindle-automation %s sale|new-release|paper-to-kindle\n", args[0])
+		fmt.Fprintln(stderr, usage)
 		return 2
 	}
 	env, err := godotenv.Read(".env")
@@ -46,14 +41,14 @@ func (c commands) runChecks(ctx context.Context, args []string, stdout, stderr i
 		return 2
 	}
 	logger := logging.New(stdout, slog.LevelInfo)
-	if err := c.executeCheck(ctx, args[0], kind, logger, stderr, env); err != nil {
-		logging.New(stderr, slog.LevelError).Error("check_error", "command", args[0], "check", kind, "error", err.Error())
+	if err := c.executeCheck(ctx, kind, logger, stderr, env); err != nil {
+		logging.New(stderr, slog.LevelError).Error("check_error", "check", kind, "error", err.Error())
 		return 1
 	}
 	return 0
 }
 
-func (c commands) executeCheck(ctx context.Context, command string, kind checks.Kind,
+func (c commands) executeCheck(ctx context.Context, kind checks.Kind,
 	logger *slog.Logger, stderr io.Writer, env map[string]string) error {
 	for _, key := range []string{"S3_BUCKET", "AWS_PROFILE", "AWS_REGION"} {
 		if strings.TrimSpace(env[key]) == "" {
@@ -65,11 +60,11 @@ func (c commands) executeCheck(ctx context.Context, command string, kind checks.
 		return err
 	}
 	keys := checks.ObjectKeys()
-	settings, err := checks.LoadConfig(ctx, store, keys.CheckerConfig, kind, command == "gist")
+	settings, err := checks.LoadConfig(ctx, store, keys.CheckerConfig, kind)
 	if err != nil {
 		return err
 	}
-	if command != "gist" && !checks.Enabled(settings, kind) {
+	if !checks.Enabled(settings, kind) {
 		logger.Info("check_disabled", "check", kind)
 		return nil
 	}
@@ -84,9 +79,6 @@ func (c commands) executeCheck(ctx context.Context, command string, kind checks.
 	path := filepath.Join(dir, "kindle-automation", fmt.Sprintf("candidates-%x.json", bucketID))
 	journal := checks.NewCandidateJournal(path)
 	updater := c.services.newGist(env["GITHUB_TOKEN"])
-	if command == "gist" {
-		return checks.New(store, keys, nil, settings, nil, nil, updater, "", logger, journal).RefreshGist(ctx, kind)
-	}
 	if settings.PaperGistError != nil {
 		logger.Warn("paper_gist_config_invalid", "error", settings.PaperGistError)
 	}

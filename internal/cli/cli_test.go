@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -43,14 +42,11 @@ func TestUsageAndInvalidArguments(t *testing.T) {
 		{name: "prints help to stdout", args: []string{"--help"}, stdoutText: usage},
 		{name: "rejects a missing command", code: 2, stderrText: usage},
 		{name: "rejects an unknown command", args: []string{"unknown", "target"}, code: 2, stderrText: usage},
-		{name: "rejects an invalid ASIN", args: []string{"product", "bad"}, code: 2, stderrText: "product ASIN"},
-		{name: "rejects extra product arguments", args: []string{"product", "B08VW446VD", "extra"}, code: 2, stderrText: "product ASIN"},
-		{name: "prints search help", args: []string{"search", "--help"}, stderrText: "search [-scope kindle|books]"},
-		{name: "rejects unknown search flags", args: []string{"search", "-invalid"}, code: 2, stderrText: "flag provided but not defined"},
-		{name: "rejects an invalid search scope", args: []string{"search", "-scope", "other", "Cuvie"}, code: 2, stderrText: "search [-scope kindle|books]"},
-		{name: "rejects a missing author", args: []string{"search", "-scope", "books"}, code: 2, stderrText: "search [-scope kindle|books]"},
+		{name: "rejects product", args: []string{"product", "B08VW446VD"}, code: 2, stderrText: usage},
+		{name: "rejects search", args: []string{"search", "作者"}, code: 2, stderrText: usage},
+		{name: "rejects a missing kind", args: []string{"check"}, code: 2, stderrText: usage},
 		{name: "rejects an unknown check", args: []string{"check", "unknown"}, code: 2, stderrText: "check sale|new-release|paper-to-kindle"},
-		{name: "rejects extra Gist arguments", args: []string{"gist", "sale", "extra"}, code: 2, stderrText: usage},
+		{name: "rejects standalone Gist updates", args: []string{"gist", "new-release"}, code: 2, stderrText: usage},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
@@ -63,25 +59,7 @@ func TestUsageAndInvalidArguments(t *testing.T) {
 	}
 }
 
-func TestProductNormalizesASINAndWritesJSON(t *testing.T) {
-	const asin = "B08VW446VD"
-	cli := commands{catalog: stubCatalog{product: func(_ context.Context, requested string) (amazon.Product, error) {
-		if requested != asin {
-			t.Fatalf("ASIN=%q, want %q", requested, asin)
-		}
-		price := 99
-		return amazon.Product{Edition: amazon.Edition{ASIN: asin, Format: "kindle"}, Title: "作品 & 作者", PriceYen: &price}, nil
-	}}}
-	var stdout, stderr bytes.Buffer
-	code := cli.run(t.Context(), []string{"product", "b08vw446vd"}, &stdout, &stderr)
-	var result amazon.Product
-	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil || code != 0 || stderr.Len() != 0 ||
-		result.ASIN != asin || result.PriceYen == nil || *result.PriceYen != 99 || !strings.Contains(stdout.String(), "作品 & 作者") {
-		t.Fatalf("exit=%d stdout=%q stderr=%q JSON error=%v", code, stdout.String(), stderr.String(), err)
-	}
-}
-
-func TestProductOnlyConfirmsAgeWithConsent(t *testing.T) {
+func TestCheckCatalogConfirmsAgeOnceWithConsent(t *testing.T) {
 	for _, consent := range []bool{false, true} {
 		name := "declined"
 		if consent {
@@ -107,44 +85,17 @@ func TestProductOnlyConfirmsAgeWithConsent(t *testing.T) {
 					return consent
 				},
 			}
-			var stdout, stderr bytes.Buffer
-			code := cli.run(t.Context(), []string{"product", asin}, &stdout, &stderr)
-			if prompts != 1 {
-				t.Fatalf("prompts=%d", prompts)
-			}
+			catalog := cli.amazonCatalog(io.Discard)
+			product, err := catalog.Product(t.Context(), asin)
 			if consent {
-				if code != 0 || confirmations != 1 || !strings.Contains(stdout.String(), asin) || stderr.Len() != 0 {
-					t.Fatalf("exit=%d confirmations=%d stdout=%q stderr=%q", code, confirmations, stdout.String(), stderr.String())
+				if err != nil || confirmations != 1 || product.ASIN != asin {
+					t.Fatalf("confirmations=%d product=%v error=%v", confirmations, product, err)
 				}
-			} else if code != 1 || confirmations != 0 || stdout.Len() != 0 || !strings.Contains(stderr.String(), verification.Error()) {
-				t.Fatalf("exit=%d confirmations=%d stdout=%q stderr=%q", code, confirmations, stdout.String(), stderr.String())
+			} else if confirmations != 0 || !errors.Is(err, verification) {
+				t.Fatalf("confirmations=%d error=%v", confirmations, err)
 			}
-		})
-	}
-}
-
-func TestSearchPassesAuthorAndScopeAndWritesJSON(t *testing.T) {
-	for _, tt := range []struct {
-		args  []string
-		scope string
-	}{
-		{args: []string{"search", "篠浦", "知螺"}, scope: "kindle"},
-		{args: []string{"search", "-scope", "books", "篠浦 知螺"}, scope: "books"},
-	} {
-		t.Run(tt.scope, func(t *testing.T) {
-			const asin = "B0GT2KKGD7"
-			cli := commands{catalog: stubCatalog{search: func(_ context.Context, author, scope string) ([]amazon.SearchHit, error) {
-				if author != "篠浦 知螺" || scope != tt.scope {
-					t.Fatalf("author=%q scope=%q", author, scope)
-				}
-				return []amazon.SearchHit{{Edition: amazon.Edition{ASIN: asin, Format: "paper"}}}, nil
-			}}}
-			var stdout, stderr bytes.Buffer
-			code := cli.run(t.Context(), tt.args, &stdout, &stderr)
-			var results []amazon.SearchHit
-			if err := json.Unmarshal(stdout.Bytes(), &results); err != nil || code != 0 || stderr.Len() != 0 ||
-				len(results) != 1 || results[0].ASIN != asin || results[0].Format != "paper" {
-				t.Fatalf("exit=%d stdout=%q stderr=%q JSON error=%v", code, stdout.String(), stderr.String(), err)
+			if _, err := catalog.Product(t.Context(), asin); !errors.Is(err, verification) || prompts != 1 {
+				t.Fatalf("prompts=%d error=%v", prompts, err)
 			}
 		})
 	}
@@ -174,16 +125,5 @@ func TestReadAgeConfirmationAcceptsYesAndReturnsOnCancellation(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("prompt remained blocked after cancellation")
-	}
-}
-
-func TestSearchReportsUpstreamErrorOnStderr(t *testing.T) {
-	cli := commands{catalog: stubCatalog{search: func(context.Context, string, string) ([]amazon.SearchHit, error) {
-		return nil, errors.New("Amazon unavailable")
-	}}}
-	var stdout, stderr bytes.Buffer
-	code := cli.run(t.Context(), []string{"search", "Cuvie"}, &stdout, &stderr)
-	if code != 1 || stdout.Len() != 0 || stderr.String() != "Amazon unavailable\n" {
-		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
