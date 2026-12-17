@@ -68,16 +68,19 @@ func (r *Runner) checkPaperBook(ctx context.Context, asin string) error {
 
 func (r *Runner) paperCandidate(sources []storage.BookRecord, match *kindleEditionMatch) candidateWork {
 	kindle := match.kindle
-	var record book.KindleBook
+	var price book.Price
+	if kindle.PriceYen != nil {
+		price = book.NewPrice(float64(*kindle.PriceYen))
+	}
+	product := r.bookRecord(kindle, match.release, price, r.now())
+	record := product
 	if match.saved != nil {
 		record = *match.saved
-	} else {
-		record = r.bookRecord(kindle, match.release, book.NewPrice(float64(*kindle.PriceYen)), r.now())
 	}
 	return candidateWork{
 		Kind: PaperToKindle, Kindle: storage.BookRecord{Book: record}, Paper: &sources[0],
 		PaperOtherSources: sources[1:], PaperAlternatives: match.alternatives,
-		AuthorRelease: productAuthorRelease(record, kindle.Authors, kindle.PriceYen), UpcomingSaved: match.upcoming, Notify: !match.upcoming,
+		AuthorRelease: productAuthorRelease(product, kindle.Authors, kindle.PriceYen), UpcomingSaved: match.upcoming, Notify: !match.upcoming,
 	}
 }
 

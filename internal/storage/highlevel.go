@@ -375,6 +375,41 @@ type AuthorReleaseUpdate struct {
 	RecordWrites func([]AuthorReleaseWrite) (func(error) error, error)
 }
 
+func (update AuthorReleaseUpdate) baselineAfterRestores(original map[string]int) (map[string]int, error) {
+	if len(original) == 0 || len(update.History) != 0 || len(update.Rejected) == 0 {
+		return original, nil
+	}
+	restored := authorWritesByDigest(update.Rejected)
+	for digest := range restored {
+		if revision, ok := update.Consumed[digest]; !ok || revision != "" {
+			delete(restored, digest)
+		}
+	}
+	baseline := maps.Clone(original)
+	for digest := range original {
+		prior, ok := restored[digest]
+		if !ok {
+			continue
+		}
+		origins, err := removeRejectedAuthorOrigins(prior.OriginalRows, restored, map[string]bool{digest: true})
+		if err != nil {
+			return nil, err
+		}
+		delete(baseline, digest)
+		for _, origin := range origins {
+			if !origin.Owned {
+				continue
+			}
+			id, err := authorRecordDigest(origin.Record)
+			if err != nil {
+				return nil, err
+			}
+			baseline[id]++
+		}
+	}
+	return baseline, nil
+}
+
 func (s *AuthorFileStore) ApplyAuthorRelease(ctx context.Context, authorName string, release AuthorRelease,
 	update AuthorReleaseUpdate) (bool, bool, error) {
 	if len(update.Rejected) > 0 {
@@ -391,41 +426,14 @@ func (s *AuthorFileStore) ApplyAuthorRelease(ctx context.Context, authorName str
 			}
 		}
 	}
-	if len(update.BaselineRows) > 0 && len(update.History) == 0 && len(update.Rejected) > 0 {
-		restored := authorWritesByDigest(update.Rejected)
-		for digest := range restored {
-			if revision, ok := update.Consumed[digest]; !ok || revision != "" {
-				delete(restored, digest)
-			}
-		}
-		baseline := maps.Clone(update.BaselineRows)
-		for digest := range update.BaselineRows {
-			prior, ok := restored[digest]
-			if !ok {
-				continue
-			}
-			origins, err := removeRejectedAuthorOrigins(prior.OriginalRows, restored, map[string]bool{digest: true})
-			if err != nil {
-				return false, false, err
-			}
-			delete(baseline, digest)
-			for _, origin := range origins {
-				if !origin.Owned {
-					continue
-				}
-				original, err := authorRecordDigest(origin.Record)
-				if err != nil {
-					return false, false, err
-				}
-				baseline[original]++
-			}
-		}
-		update.BaselineRows = baseline
-	}
 	otherHistory := slices.Concat(update.OtherWorks...)
+	confirmed := make(map[string]int)
 	var protectedRows []string
 	var rename bool
 	if seen := update.Seen; seen != nil && seen.Version.Date.Equal(release.Date) {
+		for _, id := range seen.Matched {
+			confirmed[id]++
+		}
 		protectedRows = seen.Before
 		rename = seen.Version.Title != release.Title
 	}
@@ -433,8 +441,10 @@ func (s *AuthorFileStore) ApplyAuthorRelease(ctx context.Context, authorName str
 	var changed bool
 	var exists bool
 	var writes []AuthorReleaseWrite
-	var allowed, observed map[string]int
+	var initialRows, observed map[string]int
+	original := update
 	err := mutateAuthors(ctx, s.store, s.key, defaultMergeRetries, func(records []AuthorRecord, obj Object) ([]AuthorRecord, error) {
+		update := original
 		if update.Reconcile != nil {
 			var err error
 			update.Consumed, update.Aliases, err = update.Reconcile(authorRestoreSnapshot(obj))
@@ -448,6 +458,15 @@ func (s *AuthorFileStore) ApplyAuthorRelease(ctx context.Context, authorName str
 				maps.Copy(update.Observed, counts)
 			}
 			exists = len(counts) > 0
+			return nil, err
+		}
+		baseline, err := update.baselineAfterRestores(original.BaselineRows)
+		if err != nil {
+			return nil, err
+		}
+		update.BaselineRows = baseline
+		allowed, err := update.baselineAfterRestores(initialRows)
+		if err != nil {
 			return nil, err
 		}
 		aliases, err := update.Aliases.writesForUpdate(update.History, update.Rejected)
@@ -497,6 +516,10 @@ func (s *AuthorFileStore) ApplyAuthorRelease(ctx context.Context, authorName str
 					return nil, err
 				}
 				observed[digest]++
+				if limit := confirmed[digest]; limit > 0 && observed[digest] > limit {
+					rows = append(rows, authorReleaseRow{record: r, noMerge: true})
+					continue
+				}
 				_, written := otherWorks[digest]
 				preserve := rename && !written && len(otherAliases[digest]) == 0 && !history.returned[digest] &&
 					!sameAuthorReleaseBook(r.Author.LatestReleaseURL, release.URL) && !update.restored(r)
@@ -516,6 +539,9 @@ func (s *AuthorFileStore) ApplyAuthorRelease(ctx context.Context, authorName str
 			}
 			eligible := history.returned[digest] || observed[digest] <= update.BaselineRows[digest] && len(update.Aliases) == 0
 			next, updated := planAuthorRelease(r, release, update, digest, obj.revision(), protected[digest], aliases, otherAliases, otherWorks, eligible, claimed, remaining)
+			if confirmed[digest] > 1 && len(next) == 1 {
+				next[0].noMerge = true
+			}
 			if updated && update.RecordWrites != nil {
 				retired := AuthorReleaseWrite{Before: digest, Separate: next[0].separate}
 				for _, restored := range next {
@@ -600,8 +626,8 @@ func (s *AuthorFileStore) ApplyAuthorRelease(ctx context.Context, authorName str
 		return next, nil
 	}, func(Object, *PutOptions) (func(error) error, error) {
 		if update.RecordWrites != nil {
-			if allowed == nil {
-				allowed = observed
+			if initialRows == nil {
+				initialRows = observed
 			}
 			if len(writes) > 0 {
 				return update.RecordWrites(writes)
@@ -669,13 +695,8 @@ func planAuthorRelease(record AuthorRecord, release AuthorRelease, plan AuthorRe
 			}
 			row.before = digest
 			row.origins = previous.OriginalRows
-			row.noMerge = row.noMerge || len(previous.OriginalRows) == 0
-			if release.matches(record.Author) {
+			if len(previous.OriginalRows) == 0 || release.matches(record.Author) {
 				return []authorReleaseRow{row}, false
-			}
-			if len(previous.OriginalRows) == 0 {
-				row.record = authorWithRelease(record, release)
-				return []authorReleaseRow{row}, true
 			}
 			rows := make([]authorReleaseRow, 0, len(previous.OriginalRows))
 			for _, origin := range previous.OriginalRows {

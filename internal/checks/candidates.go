@@ -522,7 +522,7 @@ func (release candidateAuthorRelease) matches(other candidateAuthorRelease) bool
 
 func (pending candidateWork) needsAuthorProduct() bool {
 	release := pending.authorRelease()
-	return pending.Kind == PaperToKindle && !release.FromProduct || release.FromProduct && len(release.Contributors) == 0
+	return release.FromProduct && len(release.Contributors) == 0
 }
 
 func (pending candidateWork) canRefreshUpcoming() bool {
@@ -715,7 +715,7 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 				before := r.journal.state
 				if err := r.journal.prepareRequest(ctx, func(state *candidateState) {
 					proposed.save(state)
-					state.rememberAuthor(key[0], author, release, writes, preserved)
+					state.rememberAuthor(key[0], author, release, writes, preserved, matched...)
 					if len(remainingAliases) != len(previousAliases) {
 						state.AuthorRestoreAliases[author] = remainingAliases
 					}
@@ -757,7 +757,7 @@ func (r *Runner) applyCandidateAuthors(ctx context.Context, pending *candidateWo
 							state.rememberCompletedAuthor(author, key[0], completedAuthorHistory{Writes: next, Observed: rows, Verified: release.FromProduct})
 						}
 						if state.Seen[key[0]] {
-							state.rememberAuthor(key[0], author, release, writes, preserved)
+							state.rememberAuthor(key[0], author, release, writes, preserved, matched...)
 						}
 					}, authorRequestArmed); err != nil {
 						r.journal.state = before
@@ -1013,9 +1013,11 @@ func (state *candidateState) rememberAuthor(asin, author string, release candida
 			applied.Before = append(applied.Before, id)
 		}
 	}
-	applied.Matched = slices.Clone(applied.Matched)
 	if len(matched) > 0 {
+		applied.Matched = slices.Clone(matched)
 		applied.Version = release.latestRelease()
+	} else {
+		applied.Matched = slices.Clone(applied.Matched)
 	}
 	for _, write := range writes {
 		if len(write.Returned) > 0 {
@@ -1029,14 +1031,11 @@ func (state *candidateState) rememberAuthor(asin, author string, release candida
 		applied.Version = release.latestRelease()
 		applied.Before = slices.DeleteFunc(applied.Before, func(id string) bool { return id == write.After })
 		applied.Matched = slices.DeleteFunc(applied.Matched, func(id string) bool { return id == write.Before })
-		matched = append(matched, write.After)
+		if !slices.Contains(applied.Matched, write.After) {
+			applied.Matched = append(applied.Matched, write.After)
+		}
 		if !slices.Contains(applied.Before, write.Before) {
 			applied.Before = append(applied.Before, write.Before)
-		}
-	}
-	for _, id := range matched {
-		if !slices.Contains(applied.Matched, id) {
-			applied.Matched = append(applied.Matched, id)
 		}
 	}
 	authors[author] = applied

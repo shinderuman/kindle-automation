@@ -312,9 +312,8 @@ func TestAuthorReturnsFollowEachRowsOwnRestoreHistory(t *testing.T) {
 	}
 }
 
-func TestAuthorReleaseHistoryHandlesUnchangedAndLegacyRowsDuringMerge(t *testing.T) {
-	for _, mode := range []string{"unchanged release", "unchanged digest", "legacy history"} {
-		legacy := mode == "legacy history"
+func TestAuthorReleaseHistoryHandlesUnchangedRowsDuringMerge(t *testing.T) {
+	for _, mode := range []string{"unchanged release", "unchanged digest"} {
 		t.Run(mode, func(t *testing.T) {
 			store := NewMemStore()
 			const key = "authors"
@@ -347,11 +346,6 @@ func TestAuthorReleaseHistoryHandlesUnchangedAndLegacyRowsDuringMerge(t *testing
 			}
 			apply(original)
 			manual := original
-			if legacy {
-				history[0].OriginalRows = nil
-				manual.Date = time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
-				manual.Title = "前倒し"
-			}
 			manualRow := `[{"Name":"作者","Memo":"manual"}]`
 			if mode == "unchanged digest" {
 				manualRow = `[{"Name":"作者"}]`
@@ -366,8 +360,8 @@ func TestAuthorReleaseHistoryHandlesUnchangedAndLegacyRowsDuringMerge(t *testing
 			}
 			store.Seed(key, string(body))
 			apply(manual)
-			if legacy || mode == "unchanged digest" {
-				if !legacy && len(rows()) != 1 {
+			if mode == "unchanged digest" {
+				if len(rows()) != 1 {
 					t.Fatal("same-digest rows were not normalized")
 				}
 				corrected := manual
@@ -383,7 +377,7 @@ func TestAuthorReleaseHistoryHandlesUnchangedAndLegacyRowsDuringMerge(t *testing
 			}
 			current := rows()
 			want := "旧作"
-			if legacy || mode == "unchanged digest" {
+			if mode == "unchanged digest" {
 				want = "題名訂正"
 			}
 			if len(current) != 2 || !slices.ContainsFunc(current, func(record AuthorRecord) bool {
@@ -950,6 +944,72 @@ func TestAuthorRestoreProtectsManualPredecessorInEitherOrder(t *testing.T) {
 			got, err := store.Get(t.Context(), "authors")
 			if err != nil || strings.Count(string(got.Body), `"O"`) != 1 || strings.Count(string(got.Body), `"X"`) != len(order)-1 {
 				t.Fatal(err, string(got.Body))
+			}
+		})
+	}
+}
+
+func TestAuthorUpdateReconcilesRestoreBeforeCountingRows(t *testing.T) {
+	for _, when := range []string{"first read", "after conflict"} {
+		t.Run(when, func(t *testing.T) {
+			store := NewMemStore()
+			authors := NewAuthorFileStore(store, "authors")
+			rows, err := DecodeAuthors([]byte(`[{"Name":"A","LatestReleaseTitle":"O","LatestReleaseDate":"2026-12-01","Memo":"original"},{"Name":"A","LatestReleaseTitle":"X","LatestReleaseDate":"2026-12-25","Memo":"original"},{"Name":"A","LatestReleaseTitle":"Other","LatestReleaseDate":"2026-12-02","Memo":"second"}]`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := func(row AuthorRecord) string {
+				id, err := authorRecordDigest(row)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return id
+			}
+			old, x, second := rows[0], rows[1], rows[2]
+			encode := func(first AuthorRecord) []byte {
+				b, err := EncodeAuthors([]AuthorRecord{first, second})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			store.Seed("authors", string(encode(x)))
+			restore := func() {
+				obj, err := store.Get(t.Context(), "authors")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Put(t.Context(), "authors", encode(old), PutOptions{IfMatch: obj.ETag, RestoreID: "receipt"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if when == "first read" {
+				restore()
+			}
+			baseline := map[string]int{digest(x): 1, digest(second): 1}
+			confirmed := false
+			_, _, err = authors.ApplyAuthorRelease(t.Context(), "A", AuthorRelease{Title: "Z", Date: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)}, AuthorReleaseUpdate{
+				BaselineRows: baseline, Rejected: []AuthorReleaseWrite{{Before: digest(old), After: digest(x), OriginalRows: []authorReleaseOrigin{{Record: old, Owned: true}}}},
+				Reconcile: func(snapshot AuthorRestoreSnapshot) (map[string]string, AuthorReleaseAliases, error) {
+					if snapshot.RestoreID == "receipt" {
+						confirmed = true
+						return map[string]string{digest(x): ""}, nil, nil
+					}
+					return nil, nil, nil
+				},
+				RecordWrites: func([]AuthorReleaseWrite) (func(error) error, error) {
+					if !confirmed {
+						restore()
+					}
+					return nil, nil
+				},
+			})
+			if err != nil || !confirmed || baseline[digest(x)] != 1 || len(baseline) != 2 {
+				t.Fatal(err, confirmed, baseline)
+			}
+			got, err := authors.Authors(t.Context())
+			if err != nil || len(got) != 2 || got[0].LatestReleaseTitle != "Z" || got[1].LatestReleaseTitle != "Z" {
+				t.Fatal(err, got)
 			}
 		})
 	}
