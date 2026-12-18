@@ -244,16 +244,12 @@ type failPutOnce struct {
 	storage.ObjectStore
 	key    string
 	failed bool
-	cause  error
 }
 
 func (s *failPutOnce) Put(ctx context.Context, key string, data []byte, opts storage.PutOptions) error {
 	if s.key == key && !s.failed {
 		s.failed = true
-		if s.cause != nil {
-			return s.cause
-		}
-		return storage.ErrWriteRejected
+		return errors.New("S3 PUT failed")
 	}
 	return s.ObjectStore.Put(ctx, key, data, opts)
 }

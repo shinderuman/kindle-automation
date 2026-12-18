@@ -22,17 +22,16 @@ type Edition struct {
 
 type Product struct {
 	Edition
-	Title                string    `json:"title"`
-	Authors              []string  `json:"authors"`
-	PriceYen             *int      `json:"price_yen"`
-	Points               *int      `json:"points"`
-	HasCoupon            bool      `json:"has_coupon"`
-	Coupon               string    `json:"coupon,omitempty"`
-	ReleaseDate          string    `json:"release_date,omitempty"`
-	ISBN10               string    `json:"isbn10,omitempty"`
-	ISBN13               string    `json:"isbn13,omitempty"`
-	Editions             []Edition `json:"editions"`
-	UnclassifiedEditions []string  `json:"-"`
+	Title       string    `json:"title"`
+	Authors     []string  `json:"authors"`
+	PriceYen    *int      `json:"price_yen"`
+	Points      *int      `json:"points"`
+	HasCoupon   bool      `json:"has_coupon"`
+	Coupon      string    `json:"coupon,omitempty"`
+	ReleaseDate string    `json:"release_date,omitempty"`
+	ISBN10      string    `json:"isbn10,omitempty"`
+	ISBN13      string    `json:"isbn13,omitempty"`
+	Editions    []Edition `json:"editions"`
 }
 
 const (
@@ -158,7 +157,7 @@ func parseProduct(doc *goquery.Document) Product {
 	if len(authors) == 0 {
 		authors = texts(byline.Find("a"))
 	}
-	edition, editions, unclassified := productEditions(doc, asin)
+	edition, editions := productEditions(doc, asin)
 	if edition.Format == unknownFormat {
 		if match := formatInByline.FindStringSubmatch(bylineText(byline)); match != nil {
 			edition.Label = bylineFormatLabel(match[1])
@@ -171,7 +170,7 @@ func parseProduct(doc *goquery.Document) Product {
 		}
 	}
 	p := Product{
-		Edition: edition, Editions: editions, UnclassifiedEditions: unclassified,
+		Edition: edition, Editions: editions,
 		Title: nodeText(doc.Find("#productTitle").First()), Authors: authors,
 		ReleaseDate: releaseDate(detailValue(doc, "#rpi-attribute-book_details-publication_date", "発売日")),
 		ISBN10:      strings.ReplaceAll(isbn10Pattern.FindString(detailValue(doc, "#rpi-attribute-book_details-isbn10", "ISBN-10")), "-", ""),
@@ -235,10 +234,9 @@ func bylineFormatLabel(label string) string {
 	return label
 }
 
-func productEditions(doc *goquery.Document, asin string) (Edition, []Edition, []string) {
+func productEditions(doc *goquery.Document, asin string) (Edition, []Edition) {
 	current := Edition{ASIN: asin, Format: unknownFormat}
 	editions := []Edition{}
-	var unclassified []string
 	const selector = "#inline-twister-expander-content-media_format li[data-asin], #inline-twister-singleton-header-media_format, #tmmSwatches .swatchElement, #mediaMatrixGridAODPopoverEntries .mm-grid-aod-popover-format-entry"
 	doc.Find(selector).Each(func(_ int, swatch *goquery.Selection) {
 		if unavailable, _ := swatch.Attr("data-initiallyunavailable"); unavailable == "true" {
@@ -250,13 +248,7 @@ func productEditions(doc *goquery.Document, asin string) (Edition, []Edition, []
 			label = directText(swatch)
 		}
 		format := formatOf(label)
-		if id == "" {
-			return
-		}
-		if format == unknownFormat {
-			if id != asin && !slices.Contains(unclassified, id) {
-				unclassified = append(unclassified, id)
-			}
+		if id == "" || format == unknownFormat {
 			return
 		}
 		edition := Edition{ASIN: id, Format: format, Label: label}
@@ -267,7 +259,7 @@ func productEditions(doc *goquery.Document, asin string) (Edition, []Edition, []
 			editions = append(editions, edition)
 		}
 	})
-	return current, editions, unclassified
+	return current, editions
 }
 
 func swatchASIN(swatch *goquery.Selection, primaryASIN string) string {

@@ -178,23 +178,6 @@ func TestMutateBooks_FailsAfterMaxRetries(t *testing.T) {
 	}
 }
 
-func TestBookWriteHookCannotSkipOrHideFailedPut(t *testing.T) {
-	for _, callPut := range []bool{false, true} {
-		store := &flakyStore{MemStore: NewMemStore(), conflicts: 10, conflictKey: "k"}
-		store.Seed("k", "[]")
-		b := book.KindleBook{ASIN: "B0GT2KKGD7"}
-		inserted, err := NewBookFileStore(store, "k").InsertIfMissingWithWrite(t.Context(), b, func(_ string, put func() error) error {
-			if callPut {
-				_ = put()
-			}
-			return nil
-		})
-		if inserted || err == nil || callPut && !errors.Is(err, ErrPreconditionFailed) || !callPut && store.conflicts != 10 {
-			t.Fatalf("callPut=%v inserted=%v put attempts=%d error=%v", callPut, inserted, 10-store.conflicts, err)
-		}
-	}
-}
-
 func TestBookUpdateKeepsMalformedPricesAndDuplicateManualFields(t *testing.T) {
 	store := NewMemStore()
 	store.Seed("k", `[{"ASIN":"B0OTHER001","Title":"first"},

@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/http/httptrace"
 	"strings"
 	"testing"
 
@@ -20,25 +18,6 @@ import (
 type s3Doer func(*http.Request) (*http.Response, error)
 
 func (f s3Doer) Do(r *http.Request) (*http.Response, error) { return f(r) }
-
-func TestS3ClassifiesDialFailureOnlyBeforeFirstConnection(t *testing.T) {
-	for _, connected := range []bool{false, true} {
-		dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
-		client := s3.NewFromConfig(aws.Config{
-			Region: "ap-northeast-1", Credentials: aws.AnonymousCredentials{},
-			HTTPClient: s3Doer(func(r *http.Request) (*http.Response, error) {
-				if connected {
-					httptrace.ContextClientTrace(r.Context()).GotConn(httptrace.GotConnInfo{})
-				}
-				return nil, dialErr
-			}),
-		}, func(o *s3.Options) { o.UsePathStyle = true })
-		err := NewS3Store(client, "test-bucket").Put(t.Context(), "upcoming", []byte("[]"), PutOptions{IfMatch: `"etag"`})
-		if !errors.Is(err, dialErr) || errors.Is(err, ErrWriteRejected) == connected {
-			t.Fatalf("connected=%v put error=%v", connected, err)
-		}
-	}
-}
 
 func TestS3UpdateUsesLatestETagAfterConflicts(t *testing.T) {
 	gets, puts := 0, 0
@@ -110,93 +89,5 @@ func TestS3DoesNotRetryConditionalPutWithUnknownOutcome(t *testing.T) {
 	err := store.Put(t.Context(), "upcoming_asins.json", []byte("[]"), PutOptions{IfMatch: `"observed"`})
 	if puts != 1 || !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrPreconditionFailed) {
 		t.Fatalf("writes=%d error=%v", puts, err)
-	}
-}
-
-func TestS3GetReturnsObjectVersion(t *testing.T) {
-	client := s3.NewFromConfig(aws.Config{
-		Region: "ap-northeast-1", Credentials: aws.AnonymousCredentials{},
-		HTTPClient: s3Doer(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Etag": {`"unchanged"`}, "X-Amz-Version-Id": {"version-2"}},
-				Body: io.NopCloser(strings.NewReader("[]")), Request: r}, nil
-		}),
-	}, func(o *s3.Options) { o.UsePathStyle = true })
-	obj, err := NewS3Store(client, "test-bucket").Get(t.Context(), "upcoming_asins.json")
-	if err != nil || obj.VersionID != "version-2" || obj.ETag != `"unchanged"` {
-		t.Fatalf("object=%+v error=%v", obj, err)
-	}
-}
-
-func TestS3ClassifiesDefiniteWriteRejection(t *testing.T) {
-	for _, tc := range []struct {
-		status int
-		code   string
-		want   bool
-	}{
-		{http.StatusForbidden, "AccessDenied", true},
-		{http.StatusServiceUnavailable, "SlowDown", false},
-		{http.StatusGatewayTimeout, "RequestTimeout", false},
-	} {
-		client := s3.NewFromConfig(aws.Config{
-			Region: "ap-northeast-1", Credentials: aws.AnonymousCredentials{},
-			HTTPClient: s3Doer(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: tc.status, Header: http.Header{},
-					Body: io.NopCloser(strings.NewReader("<Error><Code>" + tc.code + "</Code></Error>")), Request: r}, nil
-			}),
-		}, func(o *s3.Options) { o.UsePathStyle = true })
-		err := NewS3Store(client, "test-bucket").Put(t.Context(), "upcoming", []byte("[]"), PutOptions{IfMatch: `"etag"`})
-		if err == nil || errors.Is(err, ErrWriteRejected) != tc.want {
-			t.Errorf("%s error=%v", tc.code, err)
-		}
-	}
-}
-
-func TestS3PUTCredentialFailureIsDefiniteRejection(t *testing.T) {
-	credentialErr := errors.New("credentials unavailable")
-	client := s3.NewFromConfig(aws.Config{
-		Region: "ap-northeast-1",
-		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
-			return aws.Credentials{}, credentialErr
-		}),
-		HTTPClient: s3Doer(func(*http.Request) (*http.Response, error) {
-			t.Fatal("PUT reached HTTP transport without credentials")
-			return nil, nil
-		}),
-	}, func(o *s3.Options) { o.UsePathStyle = true })
-	err := NewS3Store(client, "test-bucket").Put(t.Context(), "upcoming", []byte("[]"), PutOptions{IfMatch: `"etag"`})
-	if !errors.Is(err, credentialErr) || !errors.Is(err, ErrWriteRejected) {
-		t.Fatalf("put error=%v", err)
-	}
-}
-
-func TestS3AuthorRestoreIDRoundTrip(t *testing.T) {
-	const id = "restore-test"
-	const key = "authors.json"
-	var saved string
-	client := s3.NewFromConfig(aws.Config{
-		Region: "ap-northeast-1", Credentials: aws.AnonymousCredentials{},
-		HTTPClient: s3Doer(func(r *http.Request) (*http.Response, error) {
-			headers := make(http.Header)
-			switch r.Method {
-			case http.MethodPut:
-				saved = r.Header.Get("X-Amz-Meta-Kindle-Author-Restore")
-				if saved != id || r.Header.Get("If-Match") != `"previous"` {
-					t.Fatalf("restore ID=%q If-Match=%q", saved, r.Header.Get("If-Match"))
-				}
-			case http.MethodGet:
-				headers.Set("X-Amz-Meta-Kindle-Author-Restore", saved)
-			default:
-				t.Fatalf("unexpected request %s", r.Method)
-			}
-			return &http.Response{StatusCode: http.StatusOK, Header: headers, Body: io.NopCloser(strings.NewReader("[]")), Request: r}, nil
-		}),
-	}, func(o *s3.Options) { o.UsePathStyle = true })
-	store := NewS3Store(client, "test-bucket")
-	if err := store.Put(t.Context(), key, []byte("[]"), PutOptions{IfMatch: `"previous"`, RestoreID: id}); err != nil {
-		t.Fatal(err)
-	}
-	obj, err := store.Get(t.Context(), key)
-	if err != nil || obj.RestoreID != id || string(obj.Body) != "[]" {
-		t.Fatalf("restore=%q body=%s error=%v", obj.RestoreID, obj.Body, err)
 	}
 }

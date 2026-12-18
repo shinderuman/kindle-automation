@@ -16,17 +16,12 @@ const defaultMergeRetries = 3
 var ErrTargetRemoved = errors.New("target removed")
 
 func mutateBooks(ctx context.Context, store ObjectStore, key string, maxRetry int, mutate func([]BookRecord) ([]BookRecord, error)) error {
-	return mutateBooksWithWrite(ctx, store, key, maxRetry, mutate, nil)
-}
-
-func mutateBooksWithWrite(ctx context.Context, store ObjectStore, key string, maxRetry int,
-	mutate func([]BookRecord) ([]BookRecord, error), write func(string, func() error) error) error {
-	_, err := mutateBooksReturningBody(ctx, store, key, maxRetry, mutate, write)
+	_, err := mutateBooksReturningBody(ctx, store, key, maxRetry, mutate)
 	return err
 }
 
 func mutateBooksReturningBody(ctx context.Context, store ObjectStore, key string, maxRetry int,
-	mutate func([]BookRecord) ([]BookRecord, error), write func(string, func() error) error) ([]byte, error) {
+	mutate func([]BookRecord) ([]BookRecord, error)) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= maxRetry; attempt++ {
 		obj, err := store.Get(ctx, key)
@@ -49,28 +44,9 @@ func mutateBooksReturningBody(ctx context.Context, store ObjectStore, key string
 		if bytes.Equal(body, obj.Body) {
 			return body, nil
 		}
-		var attempted bool
-		var putErr error
-		put := func() error {
-			if !attempted {
-				attempted = true
-				putErr = store.Put(ctx, key, body, PutOptions{IfMatch: obj.ETag})
-			}
-			return putErr
-		}
-		if write == nil {
-			err = put()
-		} else {
-			err = write(obj.revision(), put)
-			if err == nil {
-				err = putErr
-				if !attempted {
-					err = errors.New("write hook did not attempt PUT")
-				}
-			}
-		}
+		err = store.Put(ctx, key, body, PutOptions{IfMatch: obj.ETag})
 		if err != nil {
-			if errors.Is(putErr, ErrPreconditionFailed) && errors.Is(err, ErrPreconditionFailed) && attempt < maxRetry {
+			if errors.Is(err, ErrPreconditionFailed) && attempt < maxRetry {
 				lastErr = err
 				continue
 			}

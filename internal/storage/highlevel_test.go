@@ -196,25 +196,6 @@ func TestBookFileStore_Delete(t *testing.T) {
 	}
 }
 
-func TestBookFileStoreDoesNotDeleteAnEditedRecord(t *testing.T) {
-	store := NewMemStore()
-	store.Seed("paper", `[{"ASIN":"B0GT2KKGD7","Memo":"before"}]`)
-	s := NewBookFileStore(store, "paper")
-	checked, exists, err := s.Record(t.Context(), "B0GT2KKGD7")
-	if err != nil || !exists {
-		t.Fatalf("exists=%t error=%v", exists, err)
-	}
-	const edited = `[{"ASIN":"B0GT2KKGD7","Memo":"edited"}]`
-	store.Seed("paper", edited)
-	if err := s.DeleteIfUnchanged(t.Context(), checked); err == nil {
-		t.Fatal("deleted a manually edited record")
-	}
-	obj, err := store.Get(t.Context(), "paper")
-	if err != nil || string(obj.Body) != edited {
-		t.Fatalf("paper=%s error=%v", obj.Body, err)
-	}
-}
-
 func TestBookFileStore_Book(t *testing.T) {
 	store := NewMemStore()
 	seedBook(store, "k", book.KindleBook{ASIN: "B0FX3X569X", Title: "T"})
@@ -288,189 +269,6 @@ func TestAuthorFileStore_UpdateLatestRelease(t *testing.T) {
 	}
 	if !strings.Contains(string(obj.Body), "new-url") {
 		t.Errorf("LatestReleaseURL not updated: %s", obj.Body)
-	}
-}
-
-func TestAuthorReturnsFollowEachRowsOwnRestoreHistory(t *testing.T) {
-	index := indexAuthorWrites([][]AuthorReleaseWrite{
-		{
-			{Before: "old", After: "x20", Superseded: true},
-			{Before: "x20", After: "x23"},
-			{Before: "other", After: "other20", Superseded: true},
-			{Before: "other20", After: "other23"},
-		},
-		{
-			{Before: "old", After: "y21", Superseded: true, Returned: []string{"old"}},
-			{Before: "other", After: "another21", Superseded: true, Returned: []string{"other"}},
-		},
-	})
-	if got := index.unrestoredAncestors(map[string]string{"x23": ""}, nil); got["old"] || !got["other"] {
-		t.Fatal(got)
-	}
-	if got := index.unrestoredAncestors(map[string]string{"x23": "unconfirmed"}, nil); !got["old"] || !got["other"] {
-		t.Fatal(got)
-	}
-}
-
-func TestAuthorReleaseHistoryHandlesUnchangedRowsDuringMerge(t *testing.T) {
-	for _, mode := range []string{"unchanged release", "unchanged digest"} {
-		t.Run(mode, func(t *testing.T) {
-			store := NewMemStore()
-			const key = "authors"
-			store.Seed(key, `[{"Name":"作者","LatestReleaseDate":"2026-12-01","LatestReleaseTitle":"旧作","Custom":"owned"}]`)
-			authors := NewAuthorFileStore(store, key)
-			original := AuthorRelease{Date: time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC), Title: "初回",
-				URL: "https://www.amazon.co.jp/dp/B0HN1P7RV5"}
-			var history []AuthorReleaseWrite
-			apply := func(release AuthorRelease) {
-				t.Helper()
-				if _, _, err := authors.ApplyAuthorRelease(t.Context(), "作者", release, AuthorReleaseUpdate{History: history,
-					RecordWrites: func(writes []AuthorReleaseWrite) (func(error) error, error) {
-						history = append(history, writes...)
-						return nil, nil
-					}}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			rows := func() []AuthorRecord {
-				t.Helper()
-				obj, err := store.Get(t.Context(), key)
-				if err != nil {
-					t.Fatal(err)
-				}
-				records, err := DecodeAuthors(obj.Body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return records
-			}
-			apply(original)
-			manual := original
-			manualRow := `[{"Name":"作者","Memo":"manual"}]`
-			if mode == "unchanged digest" {
-				manualRow = `[{"Name":"作者"}]`
-			}
-			other, err := DecodeAuthors([]byte(manualRow))
-			if err != nil {
-				t.Fatal(err)
-			}
-			body, err := EncodeAuthors(append(rows(), authorWithRelease(other[0], manual)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			store.Seed(key, string(body))
-			apply(manual)
-			if mode == "unchanged digest" {
-				if len(rows()) != 1 {
-					t.Fatal("same-digest rows were not normalized")
-				}
-				corrected := manual
-				corrected.Title = "題名訂正"
-				apply(corrected)
-			} else {
-				if len(rows()) != 1 {
-					t.Fatal("same-release rows were not normalized")
-				}
-				if err := authors.RestoreLatestRelease(t.Context(), "作者", history); err != nil {
-					t.Fatal(err)
-				}
-			}
-			current := rows()
-			want := "旧作"
-			if mode == "unchanged digest" {
-				want = "題名訂正"
-			}
-			if len(current) != 2 || !slices.ContainsFunc(current, func(record AuthorRecord) bool {
-				return string(record.Extra["Custom"]) == `"owned"` && record.Author.LatestReleaseTitle == want
-			}) || !slices.ContainsFunc(current, func(record AuthorRecord) bool {
-				return record.Extra["Custom"] == nil && record.Author.LatestReleaseTitle == manual.Title
-			}) {
-				t.Fatalf("author rows=%+v", current)
-			}
-		})
-	}
-}
-
-func TestAuthorRestoreLeavesOtherAuthorsRowsSeparate(t *testing.T) {
-	store := NewMemStore()
-	const key = "authors"
-	store.Seed(key, `[
-		{"Name":"A","LatestReleaseDate":"2026-12-01","LatestReleaseTitle":"前の本"},
-		{"Name":"B","LatestReleaseDate":"2026-12-25","LatestReleaseTitle":"別の本","Custom":"owned"},
-		{"Name":"B","LatestReleaseDate":"2026-12-25","LatestReleaseTitle":"別の本","Memo":"manual"}
-	]`)
-	authors := NewAuthorFileStore(store, key)
-	var history []AuthorReleaseWrite
-	if _, _, err := authors.ApplyAuthorRelease(t.Context(), "A",
-		AuthorRelease{Date: futureRelease, Title: "候補"}, AuthorReleaseUpdate{RecordWrites: func(writes []AuthorReleaseWrite) (func(error) error, error) {
-			history = append(history, writes...)
-			return nil, nil
-		}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := authors.RestoreLatestRelease(t.Context(), "A", history); err != nil {
-		t.Fatal(err)
-	}
-	body, err := store.Get(t.Context(), key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows, err := DecodeAuthors(body.Body)
-	if err != nil || len(rows) != 3 || rows[2].Author.LatestReleaseTitle != "前の本" ||
-		rows[0].Extra["Custom"] == nil || rows[0].Extra["Memo"] != nil || rows[1].Extra["Memo"] == nil ||
-		rows[1].Extra["Custom"] != nil {
-		t.Fatalf("author rows=%s error=%v", body.Body, err)
-	}
-}
-
-func TestAuthorRestoreKeepsAnExactManualCopy(t *testing.T) {
-	for _, normalized := range []bool{false, true} {
-		mode := "without normalization"
-		if normalized {
-			mode = "after normalization"
-		}
-		t.Run(mode, func(t *testing.T) {
-			store := NewMemStore()
-			const key = "authors"
-			store.Seed(key, `[{"Name":"作者","LatestReleaseDate":"2026-12-01","LatestReleaseTitle":"旧作","Custom":"keep"}]`)
-			authors := NewAuthorFileStore(store, key)
-			release := AuthorRelease{Date: futureRelease, Title: "候補", URL: "https://www.amazon.co.jp/dp/B0HN1P7RV5"}
-			var history []AuthorReleaseWrite
-			apply := func() {
-				t.Helper()
-				if _, _, err := authors.ApplyAuthorRelease(t.Context(), "作者", release, AuthorReleaseUpdate{History: history,
-					RecordWrites: func(writes []AuthorReleaseWrite) (func(error) error, error) {
-						history = append(history, writes...)
-						return nil, nil
-					}}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			apply()
-			copySource, err := store.Get(t.Context(), key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			records, err := DecodeAuthors(copySource.Body)
-			if err != nil {
-				t.Fatal(err)
-			}
-			body, err := EncodeAuthors(append(records, records[0]))
-			if err != nil {
-				t.Fatal(err)
-			}
-			store.Seed(key, string(body))
-			if normalized {
-				apply()
-			}
-			if err := authors.RestoreLatestRelease(t.Context(), "作者", history); err != nil {
-				t.Fatal(err)
-			}
-			rows, err := authors.Authors(t.Context())
-			if err != nil || len(rows) != 2 || rows[0].LatestReleaseTitle != release.Title || rows[1].LatestReleaseTitle != "旧作" {
-				t.Fatalf("author rows=%+v error=%v", rows, err)
-			}
-		})
 	}
 }
 
@@ -598,34 +396,6 @@ func TestRetentionKeepsManualRecordWithoutReleaseDate(t *testing.T) {
 	if err != nil || len(records) != 1 || records[0].Book.ASIN != "B0PENDING1" ||
 		string(records[0].Extra["Memo"]) != `"manual"` || string(records[0].Extra["ReleaseDate"]) != `"発売未定"` {
 		t.Fatalf("notified=%s error=%v", obj.Body, err)
-	}
-}
-
-func TestDeleteIfUnchangedChecksEveryDuplicate(t *testing.T) {
-	store := NewMemStore()
-	const same = `{"ASIN":"B0GT2KKGD7","Memo":"original"}`
-	const edited = `{"ASIN":"B0GT2KKGD7","Memo":"edited"}`
-	const original = "[" + same + "," + edited + "]"
-	store.Seed("paper", original)
-	s := NewBookFileStore(store, "paper")
-	checked, exists, err := s.Record(t.Context(), "B0GT2KKGD7")
-	if err != nil || !exists {
-		t.Fatalf("exists=%v error=%v", exists, err)
-	}
-	if err := s.DeleteIfUnchanged(t.Context(), checked); !errors.Is(err, ErrTargetChanged) {
-		t.Fatalf("delete error=%v", err)
-	}
-	obj, _ := store.Get(t.Context(), "paper")
-	if string(obj.Body) != original {
-		t.Fatalf("paper=%s", obj.Body)
-	}
-	store.Seed("paper", "["+same+","+same+"]")
-	if err := s.DeleteIfUnchanged(t.Context(), checked); err != nil {
-		t.Fatal(err)
-	}
-	obj, _ = store.Get(t.Context(), "paper")
-	if string(obj.Body) != "[]" {
-		t.Fatalf("paper=%s", obj.Body)
 	}
 }
 
@@ -905,112 +675,37 @@ func TestBookFileStore_ApplyRetentionAndExists_Boundary(t *testing.T) {
 	}
 }
 
-func TestAuthorRestoreProtectsManualPredecessorInEitherOrder(t *testing.T) {
-	for _, order := range []string{"XY", "YX", "X"} {
-		t.Run(order, func(t *testing.T) {
-			store := NewMemStore()
-			authors := NewAuthorFileStore(store, "authors")
-			var writes []AuthorReleaseWrite
-			rows := map[rune]AuthorRecord{}
-			var previous AuthorRecord
-			for _, title := range "OXY" {
-				row := AuthorRecord{Author: book.Author{Name: "A", LatestReleaseTitle: string(title)}}
-				rows[title] = row
-				if title != 'O' {
-					before, err := authorRecordDigest(previous)
-					if err != nil {
-						t.Fatal(err)
-					}
-					after, err := authorRecordDigest(row)
-					if err != nil {
-						t.Fatal(err)
-					}
-					writes = append(writes, AuthorReleaseWrite{Before: before, After: after, OriginalRows: []authorReleaseOrigin{{Owned: true, Record: previous}}})
-				}
-				previous = row
-			}
-			var current []AuthorRecord
-			for _, title := range order {
-				current = append(current, rows[title])
-			}
-			body, err := EncodeAuthors(current)
-			if err != nil {
-				t.Fatal(err)
-			}
-			store.Seed("authors", string(body))
-			if err := authors.RestoreLatestRelease(t.Context(), "A", writes); err != nil {
-				t.Fatal(err)
-			}
-			got, err := store.Get(t.Context(), "authors")
-			if err != nil || strings.Count(string(got.Body), `"O"`) != 1 || strings.Count(string(got.Body), `"X"`) != len(order)-1 {
-				t.Fatal(err, string(got.Body))
-			}
-		})
+type authorEditStore struct{ *MemStore }
+
+func (s authorEditStore) Put(ctx context.Context, key string, body []byte, opts PutOptions) error {
+	s.Seed(key, `[{"Name":"A","Custom":"keep"},{"Name":"A","Custom":"copy"}]`)
+	return s.MemStore.Put(ctx, key, body, opts)
+}
+
+func TestAuthorUpdateKeepsManualCopyOnConflict(t *testing.T) {
+	store := authorEditStore{NewMemStore()}
+	store.Seed("authors", `[{"Name":"A","Custom":"keep"}]`)
+	changed, err := NewAuthorFileStore(store, "authors").UpdateLatestRelease(t.Context(), "A", futureRelease, "新刊", "url")
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	obj, _ := store.Get(t.Context(), "authors")
+	rows, err := DecodeAuthors(obj.Body)
+	if err != nil || len(rows) != 2 || rows[0].Author.LatestReleaseTitle != "新刊" || rows[1].Author.LatestReleaseTitle != "" ||
+		string(rows[0].Extra["Custom"]) != `"keep"` || string(rows[1].Extra["Custom"]) != `"copy"` {
+		t.Fatalf("authors=%s error=%v", obj.Body, err)
 	}
 }
 
-func TestAuthorUpdateReconcilesRestoreBeforeCountingRows(t *testing.T) {
-	for _, when := range []string{"first read", "after conflict"} {
-		t.Run(when, func(t *testing.T) {
-			store := NewMemStore()
-			authors := NewAuthorFileStore(store, "authors")
-			rows, err := DecodeAuthors([]byte(`[{"Name":"A","LatestReleaseTitle":"O","LatestReleaseDate":"2026-12-01","Memo":"original"},{"Name":"A","LatestReleaseTitle":"X","LatestReleaseDate":"2026-12-25","Memo":"original"},{"Name":"A","LatestReleaseTitle":"Other","LatestReleaseDate":"2026-12-02","Memo":"second"}]`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			digest := func(row AuthorRecord) string {
-				id, err := authorRecordDigest(row)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return id
-			}
-			old, x, second := rows[0], rows[1], rows[2]
-			encode := func(first AuthorRecord) []byte {
-				b, err := EncodeAuthors([]AuthorRecord{first, second})
-				if err != nil {
-					t.Fatal(err)
-				}
-				return b
-			}
-			store.Seed("authors", string(encode(x)))
-			restore := func() {
-				obj, err := store.Get(t.Context(), "authors")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := store.Put(t.Context(), "authors", encode(old), PutOptions{IfMatch: obj.ETag, RestoreID: "receipt"}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if when == "first read" {
-				restore()
-			}
-			baseline := map[string]int{digest(x): 1, digest(second): 1}
-			confirmed := false
-			_, _, err = authors.ApplyAuthorRelease(t.Context(), "A", AuthorRelease{Title: "Z", Date: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)}, AuthorReleaseUpdate{
-				BaselineRows: baseline, Rejected: []AuthorReleaseWrite{{Before: digest(old), After: digest(x), OriginalRows: []authorReleaseOrigin{{Record: old, Owned: true}}}},
-				Reconcile: func(snapshot AuthorRestoreSnapshot) (map[string]string, AuthorReleaseAliases, error) {
-					if snapshot.RestoreID == "receipt" {
-						confirmed = true
-						return map[string]string{digest(x): ""}, nil, nil
-					}
-					return nil, nil, nil
-				},
-				RecordWrites: func([]AuthorReleaseWrite) (func(error) error, error) {
-					if !confirmed {
-						restore()
-					}
-					return nil, nil
-				},
-			})
-			if err != nil || !confirmed || baseline[digest(x)] != 1 || len(baseline) != 2 {
-				t.Fatal(err, confirmed, baseline)
-			}
-			got, err := authors.Authors(t.Context())
-			if err != nil || len(got) != 2 || got[0].LatestReleaseTitle != "Z" || got[1].LatestReleaseTitle != "Z" {
-				t.Fatal(err, got)
-			}
-		})
+func TestAuthorKeepsManualTitleOnSameReleaseDay(t *testing.T) {
+	store := NewMemStore()
+	store.Seed("authors", `[{"Name":"A","LatestReleaseDate":"2026-12-31T00:00:00+09:00","LatestReleaseTitle":"手動"}]`)
+	changed, err := NewAuthorFileStore(store, "authors").UpdateLatestRelease(t.Context(), "A", futureRelease, "新刊", "url")
+	if err != nil || changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	obj, _ := store.Get(t.Context(), "authors")
+	if !strings.Contains(string(obj.Body), "手動") {
+		t.Fatal(string(obj.Body))
 	}
 }

@@ -4,19 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"strconv"
 	"sync"
 )
 
 type MemStore struct {
-	mu         sync.Mutex
-	objects    map[string]string
-	versions   map[string]uint64
-	restoreIDs map[string]string
+	mu      sync.Mutex
+	objects map[string]string
 }
 
 func NewMemStore() *MemStore {
-	return &MemStore{objects: make(map[string]string), versions: make(map[string]uint64), restoreIDs: make(map[string]string)}
+	return &MemStore{objects: make(map[string]string)}
 }
 
 func (s *MemStore) Get(_ context.Context, key string) (Object, error) {
@@ -26,7 +23,7 @@ func (s *MemStore) Get(_ context.Context, key string) (Object, error) {
 	if !ok {
 		return Object{}, ErrObjectNotFound
 	}
-	return Object{RestoreID: s.restoreIDs[key], Body: []byte(body), ETag: memETag(body), VersionID: strconv.FormatUint(s.versions[key], 10)}, nil
+	return Object{Body: []byte(body), ETag: memETag(body)}, nil
 }
 
 func (s *MemStore) Put(_ context.Context, key string, body []byte, opts PutOptions) error {
@@ -42,8 +39,6 @@ func (s *MemStore) Put(_ context.Context, key string, body []byte, opts PutOptio
 		}
 	}
 	s.objects[key] = string(body)
-	s.restoreIDs[key] = opts.RestoreID
-	s.versions[key]++
 	return nil
 }
 
@@ -51,8 +46,6 @@ func (s *MemStore) Seed(key string, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.objects[key] = body
-	delete(s.restoreIDs, key)
-	s.versions[key]++
 }
 
 func memETag(body string) string {
