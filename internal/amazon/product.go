@@ -176,10 +176,14 @@ func parseProduct(doc *goquery.Document) Product {
 		ISBN10:      strings.ReplaceAll(isbn10Pattern.FindString(detailValue(doc, "#rpi-attribute-book_details-isbn10", "ISBN-10")), "-", ""),
 		ISBN13:      strings.ReplaceAll(isbn13Pattern.FindString(detailValue(doc, "#rpi-attribute-book_details-isbn13", "ISBN-13")), "-", ""),
 	}
-	coupon := doc.Find(".couponLabelText").First()
-	p.Coupon = directText(coupon)
-	p.HasCoupon = coupon.Length() > 0 ||
-		strings.Contains(nodeText(doc.Find("i.a-icon-addon.newCouponBadge")), "クーポン")
+	p.Coupon = nodeText(doc.Find("#combinedBuyBox .ct-coupon-tile .ct-coupon-tile-price-content").First())
+	p.HasCoupon = p.Coupon != ""
+	if !p.HasCoupon {
+		coupon := doc.Find(".couponLabelText").First()
+		p.Coupon = directText(coupon)
+		p.HasCoupon = coupon.Length() > 0 ||
+			strings.Contains(nodeText(doc.Find("i.a-icon-addon.newCouponBadge")), "クーポン")
+	}
 	switch edition.Format {
 	case kindleFormat:
 		p.PriceYen = kindlePurchasePrice(doc, asin)

@@ -49,6 +49,27 @@ func TestKindlePurchaseUsesBuyBoxPriceAndHandlesMissingCoupon(t *testing.T) {
 	}
 }
 
+func TestKindleCouponTile(t *testing.T) {
+	for _, state := range []struct{ class, label string }{
+		{"unclaimed", "クーポン"},
+		{"claimed", "クーポン適用済み"},
+	} {
+		t.Run(state.class, func(t *testing.T) {
+			page := `<link rel="canonical" href="/dp/B08VW446VD">
+<h1 id="productTitle">作品</h1><div id="bylineInfo">形式: Kindle版</div>
+<div id="combinedBuyBox">
+<span class="apex-pricetopay-accessibility-label">￥660</span>
+<div class="ct-coupon-tile ` + state.class + `"><span class="ct-coupon-tile-text-content">
+<span>` + state.label + `</span><span class="ct-coupon-tile-price-content">
+<span class="a-size-base a-text-normal"> 32%OFF </span></span></span></div></div>`
+			product, err := serve(200, "", page).Product(t.Context(), "B08VW446VD")
+			if err != nil || !product.HasCoupon || product.Coupon != "32%OFF" || product.PriceYen == nil || *product.PriceYen != 660 {
+				t.Fatalf("product=%+v error=%v", product, err)
+			}
+		})
+	}
+}
+
 func TestProductUsesPaidKindlePriceAfterZeroInBuyBox(t *testing.T) {
 	const page = `<link rel="canonical" href="/dp/B08VW446VD">
 <h1 id="productTitle">作品</h1><div id="bylineInfo">形式: Kindle版</div>
