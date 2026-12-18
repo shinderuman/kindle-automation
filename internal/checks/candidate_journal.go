@@ -34,10 +34,10 @@ type paperMatch struct {
 }
 
 type candidateWork struct {
-	Notify bool
-	Kind   Kind
-	Author string
-	Paper  *storage.BookRecord
+	Notify  bool
+	Kind    Kind
+	Authors []string
+	Paper   *storage.BookRecord
 }
 
 func NewCandidateJournal(path string) *CandidateJournal {

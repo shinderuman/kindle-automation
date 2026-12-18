@@ -240,3 +240,24 @@ func TestNewReleaseUsesConfirmedContributorAcrossSearches(t *testing.T) {
 		t.Fatalf("messages=%v", out.messages)
 	}
 }
+
+func TestNewReleaseResumesWithTrackedCoauthor(t *testing.T) {
+	store, keys := checkFixtures()
+	store.Seed(keys.Authors, `[{"Name":"作者A"},{"Name":"作者B"}]`)
+	hit := sampleKindleHit()
+	hit.Authors = []string{"作者A", "作者B"}
+	catalog := confirmedHitCatalog(hit)
+	catalog.authorHits = map[string]map[string][]amazon.SearchHit{"作者A": {"kindle": {hit}}}
+	runner, out := testRunner(&failPutOnce{ObjectStore: store, key: keys.Notified}, keys, catalog)
+	if err := runner.Run(t.Context(), NewRelease); err == nil || len(out.messages) != 0 {
+		t.Fatalf("first run error=%v messages=%v", err, out.messages)
+	}
+	store.Seed(keys.Authors, `[{"Name":"作者B"}]`)
+	if err := runner.Run(t.Context(), NewRelease); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustObject(t, store, keys.Notified); !strings.Contains(got, hit.ASIN) || len(out.messages) != 1 ||
+		!strings.Contains(out.messages[0], "作者B") || strings.Contains(out.messages[0], "作者A") {
+		t.Fatalf("notified=%s messages=%v", got, out.messages)
+	}
+}

@@ -38,14 +38,18 @@ func (r *Runner) resumeCandidates(ctx context.Context, kind Kind, authors []stri
 		if pending.Kind != kind {
 			continue
 		}
-		if kind == NewRelease && !slices.Contains(authors, pending.Author) {
-			if err := r.journal.update(func(state *candidateState) { delete(state.Pending, asin) }); err != nil {
-				failures = append(failures, err)
-			}
-			continue
-		}
 		if pending.Paper != nil {
 			resumed[pending.Paper.Book.ASIN] = true
+		} else {
+			pending.Authors = slices.DeleteFunc(slices.Clone(pending.Authors), func(name string) bool {
+				return !slices.Contains(authors, name)
+			})
+			if len(pending.Authors) == 0 {
+				if err := r.journal.update(func(state *candidateState) { delete(state.Pending, asin) }); err != nil {
+					failures = append(failures, err)
+				}
+				continue
+			}
 		}
 		if err := r.completeCandidate(ctx, asin, pending); err != nil {
 			failures = append(failures, fmt.Errorf("resume %s: %w", asin, err))
@@ -122,7 +126,7 @@ func (r *Runner) finishCandidate(asin string, paper *storage.BookRecord, kindle 
 func candidateNotification(pending candidateWork, kindle book.KindleBook) string {
 	if pending.Paper == nil {
 		return fmt.Sprintf("📚 新刊予定があります: %s\n作者: %s\n発売日: %s\nASIN: %s\n%s",
-			kindle.Title, pending.Author, kindle.ReleaseDate.Format(time.DateOnly), kindle.ASIN, kindle.URL)
+			kindle.Title, pending.Authors[0], kindle.ReleaseDate.Format(time.DateOnly), kindle.ASIN, kindle.URL)
 	}
 	paper := pending.Paper.Book
 	paperLine := "📕 紙書籍(価格取得不可): " + paper.URL

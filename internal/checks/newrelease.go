@@ -102,7 +102,7 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 		_, err := r.paper.InsertIfMissing(ctx, record)
 		return err
 	}
-	tracked := false
+	var tracked []string
 	for _, name := range trackedAuthors {
 		if !authorMatches(name, candidate.Authors) {
 			continue
@@ -111,16 +111,18 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 		if err != nil {
 			return err
 		}
-		tracked = tracked || exists
+		if exists {
+			tracked = append(tracked, name)
+		}
 	}
 	wasNotified, err := r.notified.ApplyRetentionAndExists(ctx, record.ASIN, now)
 	if err != nil {
 		return err
 	}
-	if !tracked || wasNotified || r.journal.state.Seen[record.ASIN] || !releaseDayJST(date).After(now) {
+	if len(tracked) == 0 || wasNotified || r.journal.state.Seen[record.ASIN] || !releaseDayJST(date).After(now) {
 		return nil
 	}
-	return r.saveCandidate(ctx, record, candidateWork{Kind: NewRelease, Author: author})
+	return r.saveCandidate(ctx, record, candidateWork{Kind: NewRelease, Authors: tracked})
 }
 
 func releaseDayJST(date time.Time) time.Time {
