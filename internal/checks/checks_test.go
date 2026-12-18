@@ -126,29 +126,48 @@ func TestSaleUsesPreviousPriceWhenMaxPriceIsMissing(t *testing.T) {
 	}
 }
 
-func TestNewReleaseRechecksEditionAfterCardPriceExcluded(t *testing.T) {
+func TestNewReleaseRequiresConfirmedAuthor(t *testing.T) {
 	store, keys := checkFixtures()
 	hit := sampleKindleHit()
-	product := amazon.Product{Edition: hit.Edition, Title: hit.Title, Authors: hit.Authors, ReleaseDate: hit.ReleaseDate, PriceYen: hit.PriceYen}
-	price := 99
-	hit.PriceYen = &price
-	link := amazon.SearchHit{Edition: hit.Edition, LinkedEdition: true}
-	runner, out := testRunner(store, keys, testCatalog{
-		products: map[string]amazon.Product{hit.ASIN: product},
-		hits:     map[string][]amazon.SearchHit{"kindle": {hit}, "books": {link}},
-	})
+	catalog := confirmedHitCatalog(hit)
+	product := catalog.products[hit.ASIN]
+	product.Authors = []string{"別の著者"}
+	catalog.products[hit.ASIN] = product
+	catalog.hits = map[string][]amazon.SearchHit{"kindle": {hit}}
+	runner, out := testRunner(store, keys, catalog)
+	before := mustObject(t, store, keys.Authors)
 	if err := runner.Run(t.Context(), NewRelease); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustObject(t, store, keys.Upcoming); !strings.Contains(got, `"CurrentPrice": 773`) || len(out.messages) != 1 {
-		t.Fatalf("upcoming=%s notifications=%v", got, out.messages)
+	if got := mustObject(t, store, keys.Authors); got != before || mustObject(t, store, keys.Upcoming) != "[]" || len(out.messages) != 0 {
+		t.Fatalf("authors=%s notifications=%v", got, out.messages)
+	}
+}
+
+func TestNewReleaseSkipsRemovedAuthorOnResume(t *testing.T) {
+	store, keys := checkFixtures()
+	hit := sampleKindleHit()
+	catalog := confirmedHitCatalog(hit)
+	catalog.hits = map[string][]amazon.SearchHit{"kindle": {hit}}
+	runner, out := testRunner(&failPutOnce{ObjectStore: store, key: keys.Notified}, keys, catalog)
+	if err := runner.Run(t.Context(), NewRelease); err == nil {
+		t.Fatal("missing Notified write error")
+	}
+	store.Seed(keys.Authors, "[]")
+	if err := runner.Run(t.Context(), NewRelease); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustObject(t, store, keys.Notified); got != "[]" || len(out.messages) != 0 || len(runner.journal.state.Pending) != 0 {
+		t.Fatalf("notified=%s messages=%v pending=%v", got, out.messages, runner.journal.state.Pending)
 	}
 }
 
 func TestNewReleaseDoesNotQueueKindleOnReleaseDayInJST(t *testing.T) {
 	store, keys := checkFixtures()
 	hit := sampleKindleHit()
-	runner, out := testRunner(store, keys, testCatalog{hits: map[string][]amazon.SearchHit{"kindle": {hit}}})
+	catalog := confirmedHitCatalog(hit)
+	catalog.hits = map[string][]amazon.SearchHit{"kindle": {hit}}
+	runner, out := testRunner(store, keys, catalog)
 	runner.now = func() time.Time { return time.Date(2026, 12, 18, 0, 0, 0, 0, jst) }
 	if err := runner.Run(t.Context(), NewRelease); err != nil {
 		t.Fatal(err)
@@ -188,12 +207,11 @@ func TestNewReleaseUsesBothSearchDepartmentsAndPreservesS3Contracts(t *testing.T
 	}
 	paper := amazon.Product{Edition: amazon.Edition{ASIN: "B0GT2KKGD7", Format: "paper"},
 		Title: "紙の本", Authors: authors, ReleaseDate: "2026-12-12"}
-	catalog := testCatalog{
-		products: map[string]amazon.Product{paper.ASIN: paper},
-		hits: map[string][]amazon.SearchHit{
-			"kindle": {kindle},
-			"books":  {kindle, {Edition: paper.Edition, Title: paper.Title, Authors: authors}},
-		},
+	catalog := confirmedHitCatalog(kindle)
+	catalog.products[paper.ASIN] = paper
+	catalog.hits = map[string][]amazon.SearchHit{
+		"kindle": {kindle},
+		"books":  {kindle, {Edition: paper.Edition, Title: paper.Title, Authors: authors}},
 	}
 	runner, outputs := testRunner(store, keys, catalog)
 	for range 2 {
@@ -226,7 +244,9 @@ func TestNewReleaseKeepsManuallyRemovedUpcomingCandidateRemoved(t *testing.T) {
 	const asin = "B0HN1P7RV5"
 	hit := amazon.SearchHit{Edition: amazon.Edition{ASIN: asin, Format: "kindle"},
 		Title: "新刊", Authors: []string{"篠浦知螺"}, ReleaseDate: "2026-12-18", PriceYen: &price}
-	runner, outputs := testRunner(store, keys, testCatalog{hits: map[string][]amazon.SearchHit{"kindle": {hit}}})
+	catalog := confirmedHitCatalog(hit)
+	catalog.hits = map[string][]amazon.SearchHit{"kindle": {hit}}
+	runner, outputs := testRunner(store, keys, catalog)
 	if err := runner.Run(t.Context(), NewRelease); err != nil {
 		t.Fatal(err)
 	}

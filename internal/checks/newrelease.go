@@ -38,78 +38,69 @@ func (r *Runner) checkAuthor(ctx context.Context, author string, trackedAuthors 
 			if scope == "kindle" && hit.Position > 10 || completed[hit.ASIN] {
 				continue
 			}
-			confirmed, err := r.checkReleaseCandidate(ctx, author, trackedAuthors, hit, details)
+			err := r.checkReleaseCandidate(ctx, author, trackedAuthors, hit, details)
+			_, completed[hit.ASIN] = details[hit.ASIN]
 			if err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", hit.ASIN, err))
 				if amazon.AccessRestricted(err) {
 					return errors.Join(failures...)
 				}
-				continue
 			}
-			completed[hit.ASIN] = confirmed
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, trackedAuthors []string, hit amazon.SearchHit, details map[string]amazon.Product) (bool, error) {
+func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, trackedAuthors []string, hit amazon.SearchHit, details map[string]amazon.Product) error {
 	candidate, verified := details[hit.ASIN]
 	if !verified && !hit.LinkedEdition {
 		if r.excludesTitle(hit.Title) || len(hit.Authors) > 0 && !authorMatches(author, hit.Authors) {
-			return false, nil
+			return nil
 		}
 		if hit.Format == "paper" {
 			exists, err := r.paper.Exists(ctx, hit.ASIN)
 			if err != nil || exists {
-				return exists, err
+				return err
 			}
 		}
 	}
-	if !verified && (r.isPaperConversion(hit.ASIN) || hit.LinkedEdition || hit.Format != "kindle" ||
-		hit.ReleaseDate == "" || hit.PriceYen == nil || len(hit.Authors) == 0) {
+	if !verified {
 		var err error
 		candidate, err = r.catalog.Product(ctx, hit.ASIN)
 		if err != nil {
-			return false, err
+			return err
 		}
 		details[hit.ASIN] = candidate
-		verified = true
-	}
-	if !verified {
-		candidate = amazon.Product{
-			Edition: hit.Edition, Title: hit.Title, Authors: hit.Authors,
-			ReleaseDate: hit.ReleaseDate, PriceYen: hit.PriceYen,
-		}
 	}
 	if !authorMatches(author, candidate.Authors) || r.excludesTitle(candidate.Title) {
-		return true, nil
+		return nil
 	}
 	if candidate.Format != "paper" && candidate.Format != "kindle" {
-		return true, nil
+		return nil
 	}
 	price := book.UnknownPrice()
 	if candidate.PriceYen != nil {
 		if *candidate.PriceYen <= r.config.NewReleaseChecker.MinPrice {
-			return false, nil
+			return nil
 		}
 		price = book.NewPrice(float64(*candidate.PriceYen))
 	}
 	if candidate.Format == "kindle" && !price.Valid() {
-		return false, fmt.Errorf("purchase price unavailable for Kindle edition")
+		return fmt.Errorf("purchase price unavailable for Kindle edition")
 	}
 	date, err := time.Parse(time.DateOnly, candidate.ReleaseDate)
 	if err != nil {
-		return false, fmt.Errorf("release date unavailable")
+		return fmt.Errorf("release date unavailable")
 	}
 	now := r.now()
 	record := r.bookRecord(candidate, date, price, now)
 	if candidate.Format == "paper" {
 		cutoff := releaseDayJST(now).AddDate(0, 0, -7)
 		if !releaseDayJST(date).After(cutoff) {
-			return true, nil
+			return nil
 		}
 		_, err := r.paper.InsertIfMissing(ctx, record)
-		return true, err
+		return err
 	}
 	tracked := false
 	for _, name := range trackedAuthors {
@@ -118,30 +109,18 @@ func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, track
 		}
 		_, exists, err := r.authors.ApplyLatestRelease(ctx, name, date, record.Title, book.CleanURL(record.URL))
 		if err != nil {
-			return false, err
+			return err
 		}
 		tracked = tracked || exists
 	}
 	wasNotified, err := r.notified.ApplyRetentionAndExists(ctx, record.ASIN, now)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if !tracked || wasNotified || r.journal.state.Seen[record.ASIN] || !releaseDayJST(date).After(now) {
-		return verified, nil
+		return nil
 	}
-	return true, r.saveCandidate(ctx, record, candidateWork{Kind: NewRelease, Author: author})
-}
-
-func (r *Runner) isPaperConversion(asin string) bool {
-	if r.journal.state.Pending[asin].Kind == PaperToKindle {
-		return true
-	}
-	for _, match := range r.journal.state.PaperMatches {
-		if match.KindleASIN == asin {
-			return true
-		}
-	}
-	return false
+	return r.saveCandidate(ctx, record, candidateWork{Kind: NewRelease, Author: author})
 }
 
 func releaseDayJST(date time.Time) time.Time {

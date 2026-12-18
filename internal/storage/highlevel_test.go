@@ -675,15 +675,18 @@ func TestBookFileStore_ApplyRetentionAndExists_Boundary(t *testing.T) {
 	}
 }
 
-type authorEditStore struct{ *MemStore }
+type authorEditStore struct {
+	*MemStore
+	edit string
+}
 
 func (s authorEditStore) Put(ctx context.Context, key string, body []byte, opts PutOptions) error {
-	s.Seed(key, `[{"Name":"A","Custom":"keep"},{"Name":"A","Custom":"copy"}]`)
+	s.Seed(key, s.edit)
 	return s.MemStore.Put(ctx, key, body, opts)
 }
 
 func TestAuthorUpdateKeepsManualCopyOnConflict(t *testing.T) {
-	store := authorEditStore{NewMemStore()}
+	store := authorEditStore{NewMemStore(), `[{"Name":"A","Custom":"keep"},{"Name":"A","Custom":"copy"}]`}
 	store.Seed("authors", `[{"Name":"A","Custom":"keep"}]`)
 	changed, err := NewAuthorFileStore(store, "authors").UpdateLatestRelease(t.Context(), "A", futureRelease, "新刊", "url")
 	if err != nil || !changed {
@@ -707,5 +710,15 @@ func TestAuthorKeepsManualTitleOnSameReleaseDay(t *testing.T) {
 	obj, _ := store.Get(t.Context(), "authors")
 	if !strings.Contains(string(obj.Body), "手動") {
 		t.Fatal(string(obj.Body))
+	}
+}
+
+func TestAuthorUpdatePreservesManualDateEditOnConflict(t *testing.T) {
+	store := authorEditStore{NewMemStore(), `[{"Name":"A","LatestReleaseDate":"出版社確認中"}]`}
+	store.Seed("authors", `[{"Name":"A","LatestReleaseDate":"発売未定"}]`)
+	changed, err := NewAuthorFileStore(store, "authors").UpdateLatestRelease(t.Context(), "A", futureRelease, "新刊", "url")
+	obj, _ := store.Get(t.Context(), "authors")
+	if err != nil || changed || string(obj.Body) != store.edit {
+		t.Fatalf("changed=%v err=%v authors=%s", changed, err, obj.Body)
 	}
 }

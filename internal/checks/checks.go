@@ -156,7 +156,6 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 		if err := r.rememberNotified(ctx); err != nil {
 			return err
 		}
-		resumedPaper, failures = r.resumeCandidates(ctx, kind)
 	}
 	var list []string
 	var check func(context.Context, string) error
@@ -178,11 +177,13 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 		for _, author := range book.DedupAuthors(authors) {
 			list = append(list, author.Name)
 		}
+		_, failures = r.resumeCandidates(ctx, kind, list)
 		details := make(map[string]amazon.Product)
 		check = func(ctx context.Context, author string) error {
 			return r.checkAuthor(ctx, author, list, details)
 		}
 	case PaperToKindle:
+		resumedPaper, failures = r.resumeCandidates(ctx, kind, nil)
 		targets, err := r.paperQueue(ctx)
 		if err != nil {
 			return errors.Join(append(failures, err)...)

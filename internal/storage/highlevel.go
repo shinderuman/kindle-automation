@@ -233,6 +233,7 @@ func (s *AuthorFileStore) UpdateLatestRelease(ctx context.Context, authorName st
 func (s *AuthorFileStore) ApplyLatestRelease(ctx context.Context, authorName string, releaseDate time.Time, title, url string) (bool, bool, error) {
 	jst := time.FixedZone("JST", 9*60*60)
 	var original book.Author
+	var originalDate json.RawMessage
 	for attempt := 0; ; attempt++ {
 		obj, err := s.store.Get(ctx, s.key)
 		if err != nil {
@@ -249,7 +250,11 @@ func (s *AuthorFileStore) ApplyLatestRelease(ctx context.Context, authorName str
 		row := &records[index]
 		if attempt == 0 {
 			original = row.Author
-		} else if row.Author != original {
+			originalDate = row.Extra["LatestReleaseDate"]
+		} else if !row.Author.LatestReleaseDate.Equal(original.LatestReleaseDate) ||
+			!bytes.Equal(row.Extra["LatestReleaseDate"], originalDate) ||
+			row.Author.LatestReleaseTitle != original.LatestReleaseTitle || row.Author.LatestReleaseURL != original.LatestReleaseURL ||
+			row.Author.URL != original.URL {
 			return false, true, nil
 		}
 		changed := releaseDate.In(jst).Format(time.DateOnly) > row.Author.LatestReleaseDate.In(jst).Format(time.DateOnly)

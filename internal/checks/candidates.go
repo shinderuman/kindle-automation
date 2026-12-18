@@ -3,6 +3,7 @@ package checks
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/shinderuman/kindle-automation/internal/domain/book"
@@ -30,11 +31,17 @@ func (r *Runner) rememberNotified(ctx context.Context) error {
 	})
 }
 
-func (r *Runner) resumeCandidates(ctx context.Context, kind Kind) (map[string]bool, []error) {
+func (r *Runner) resumeCandidates(ctx context.Context, kind Kind, authors []string) (map[string]bool, []error) {
 	resumed := make(map[string]bool)
 	var failures []error
 	for asin, pending := range r.journal.state.Pending {
 		if pending.Kind != kind {
+			continue
+		}
+		if kind == NewRelease && !slices.Contains(authors, pending.Author) {
+			if err := r.journal.update(func(state *candidateState) { delete(state.Pending, asin) }); err != nil {
+				failures = append(failures, err)
+			}
 			continue
 		}
 		if pending.Paper != nil {
@@ -81,7 +88,7 @@ func (r *Runner) completeCandidate(ctx context.Context, asin string, pending can
 			return err
 		}
 		if !exists || !paper.Matches(*pending.Paper) ||
-			!paper.Book.ReleaseDate.IsZero() && !sameReleaseDay(paper.Book.ReleaseDate, kindle.ReleaseDate) {
+			!sameReleaseDay(paper.Book.ReleaseDate, kindle.ReleaseDate) {
 			return r.finishCandidate(asin, nil, kindle)
 		}
 	} else if !releaseDayJST(kindle.ReleaseDate).After(r.now()) || r.excludesTitle(kindle.Title) {

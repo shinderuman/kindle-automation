@@ -40,18 +40,14 @@ func (r *Runner) checkPaperBook(ctx context.Context, asin string) error {
 		}
 	}
 	source := sources[0]
-	paperDate := source.Book.ReleaseDate
 	var failures []error
 	var selected book.KindleBook
 	for _, edition := range paper.Editions {
 		if edition.ASIN == asin || edition.Format != "kindle" {
 			continue
 		}
-		if paperDate.IsZero() {
-			paperDate, err = time.Parse(time.DateOnly, paper.ReleaseDate)
-			if err != nil {
-				return fmt.Errorf("paper release date unavailable")
-			}
+		if source.Book.ReleaseDate.IsZero() {
+			return fmt.Errorf("paper release date unavailable for %s", asin)
 		}
 		kindle, err := r.catalog.Product(ctx, edition.ASIN)
 		if err != nil {
@@ -66,7 +62,7 @@ func (r *Runner) checkPaperBook(ctx context.Context, asin string) error {
 			failures = append(failures, fmt.Errorf("%s: Kindle edition or release date unavailable", edition.ASIN))
 			continue
 		}
-		if !sameReleaseDay(paperDate, release) {
+		if !sameReleaseDay(source.Book.ReleaseDate, release) {
 			continue
 		}
 		known, err := r.known.KnownState(ctx, kindle.ASIN, asin)

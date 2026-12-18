@@ -190,7 +190,8 @@ func TestNewReleaseUpdatesTrackedCoauthorsAndNotifiesOnce(t *testing.T) {
 	store.Seed(keys.Authors, `[{"Name":"作者A"},{"Name":"作者B"}]`)
 	hit := sampleKindleHit()
 	hit.Authors = []string{"作者A", "作者B"}
-	catalog := testCatalog{authorHits: map[string]map[string][]amazon.SearchHit{"作者A": {"kindle": {hit}}}}
+	catalog := confirmedHitCatalog(hit)
+	catalog.authorHits = map[string]map[string][]amazon.SearchHit{"作者A": {"kindle": {hit}}}
 	runner, out := testRunner(store, keys, catalog)
 	if err := runner.Run(t.Context(), NewRelease); err != nil {
 		t.Fatal(err)
@@ -200,15 +201,20 @@ func TestNewReleaseUpdatesTrackedCoauthorsAndNotifiesOnce(t *testing.T) {
 	}
 }
 
-func TestNewReleaseUsesProductDateFromLinkedEdition(t *testing.T) {
+func TestNewReleaseUsesProductDateAndFetchesEachASINOnce(t *testing.T) {
 	store, keys := checkFixtures()
 	hit := sampleKindleHit()
 	catalog := confirmedHitCatalog(hit)
 	hit.ReleaseDate = "2026-12-01"
 	catalog.hits = map[string][]amazon.SearchHit{"kindle": {hit}, "books": {{Edition: hit.Edition, LinkedEdition: true}}}
 	runner, out := testRunner(store, keys, catalog)
+	calls := 0
+	runner.catalog = catalogBeforeProduct{testCatalog: catalog, before: func(string) { calls++ }}
 	if err := runner.Run(t.Context(), NewRelease); err != nil {
 		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("product calls = %d", calls)
 	}
 	if got := mustObject(t, store, keys.Upcoming); !strings.Contains(got, "2026-12-18") || len(out.messages) != 1 {
 		t.Fatalf("upcoming=%s messages=%v", got, out.messages)
