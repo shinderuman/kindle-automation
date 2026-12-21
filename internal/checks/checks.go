@@ -225,7 +225,7 @@ func (r *Runner) refreshGist(ctx context.Context, kind Kind) error {
 		if err != nil {
 			return err
 		}
-		markdown = gist.BooksMarkdown(book.SortBooks(book.DedupBooks(books)))
+		markdown = gist.BooksMarkdown(book.SortBooks(book.DedupBooks(books)), kind == Sale)
 	}
 	if id == "" || filename == "" {
 		return fmt.Errorf("%s Gist needs GistID and GistFilename", kind)

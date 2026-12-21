@@ -108,7 +108,8 @@ func TestSaleUpdatesOnlyTrackedPriceHistoryAndPublishesSale(t *testing.T) {
 	}
 	if strings.Contains(got, "B0HN1P7RV5") || !strings.Contains(mustObject(t, store, keys.Upcoming), "B0HN1P7RV5") ||
 		len(outputs.messages) != 1 || !strings.Contains(outputs.messages[0], "561円") ||
-		!strings.Contains(outputs.published["sale"], "99円") {
+		!strings.Contains(outputs.published["sale"], "99円") ||
+		!strings.Contains(outputs.published["sale"], `tag=a&ref=b "created_at=2026-08-01"`) {
 		t.Fatalf("sale outputs = %+v", outputs)
 	}
 }
@@ -314,7 +315,7 @@ func TestPaperConversionRetriesS3WriteAndRemovesSource(t *testing.T) {
 func TestPaperCheckPreservesKindleEntryAndFinishes(t *testing.T) {
 	store, keys := checkFixtures()
 	const asin = "B0HVHKGLVX"
-	record := `[{"ASIN":"B0HVHKGLVX","Title":"Kindle版"}]`
+	record := `[{"ASIN":"B0HVHKGLVX","Title":"Kindle版","CreatedAt":"2026-08-01T00:00:00Z"}]`
 	store.Seed(keys.Paper, record)
 	runner, outputs := testRunner(store, keys, testCatalog{products: map[string]amazon.Product{
 		asin: {Edition: amazon.Edition{ASIN: asin, Format: "kindle"}},
@@ -327,5 +328,8 @@ func TestPaperCheckPreservesKindleEntryAndFinishes(t *testing.T) {
 	}
 	if len(outputs.messages) != 0 {
 		t.Fatalf("unexpected notifications: %v", outputs.messages)
+	}
+	if !strings.Contains(outputs.published["paper"], "Kindle版") || strings.Contains(outputs.published["paper"], "created_at=") {
+		t.Fatalf("paper Gist=%q", outputs.published["paper"])
 	}
 }

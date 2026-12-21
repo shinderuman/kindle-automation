@@ -13,7 +13,7 @@ func TestBooksMarkdown_FormatAndMonsterSuffix(t *testing.T) {
 		{Title: "通常作品", ReleaseDate: time.Date(2026, 8, 28, 0, 0, 0, 0, time.UTC), CurrentPrice: book.NewPrice(759), URL: "https://www.amazon.co.jp/dp/B000000001"},
 		{Title: "モンスターコミックス作品", ReleaseDate: time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC), CurrentPrice: book.NewPrice(500), URL: "https://www.amazon.co.jp/dp/B000000002"},
 	}
-	got := BooksMarkdown(books)
+	got := BooksMarkdown(books, false)
 	if !strings.HasPrefix(got, "## 合計 2冊\n") {
 		t.Errorf("header mismatch: %q", got)
 	}
@@ -25,15 +25,30 @@ func TestBooksMarkdown_FormatAndMonsterSuffix(t *testing.T) {
 	}
 }
 
+func TestBooksMarkdownRegistrationDate(t *testing.T) {
+	books := []book.KindleBook{
+		{Title: "モンスターコミックス", ReleaseDate: time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC), CurrentPrice: book.NewPrice(500), URL: "https://example.com/1?tag=example-22&ref=wishlist", CreatedAt: time.Date(2025, 12, 20, 15, 0, 0, 0, time.UTC)},
+		{Title: "登録日なし", ReleaseDate: time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC), CurrentPrice: book.NewPrice(100), URL: "https://example.com/2"},
+	}
+	want := "## 合計 2冊\n* [[2026-12-21]モンスターコミックス 👹 (500円)](https://example.com/1?tag=example-22&ref=wishlist \"created_at=2025-12-21\")\n* [[2026-12-19]登録日なし (100円)](https://example.com/2)"
+	if got := BooksMarkdown(books, true); got != want {
+		t.Fatalf("wishlist markdown=%q, want %q", got, want)
+	}
+	want = strings.Replace(want, ` "created_at=2025-12-21"`, "", 1)
+	if got := BooksMarkdown(books, false); got != want {
+		t.Fatalf("paper markdown=%q, want %q", got, want)
+	}
+}
+
 func TestBooksMarkdown_Empty(t *testing.T) {
-	got := BooksMarkdown(nil)
+	got := BooksMarkdown(nil, false)
 	if got != "## 合計 0冊\n" {
 		t.Errorf("empty = %q", got)
 	}
 }
 
 func TestBooksMarkdownDisplaysMissingPrice(t *testing.T) {
-	got := BooksMarkdown([]book.KindleBook{{Title: "作品 ] 改訂版", URL: "https://example.org/book"}})
+	got := BooksMarkdown([]book.KindleBook{{Title: "作品 ] 改訂版", URL: "https://example.org/book"}}, false)
 	if !strings.Contains(got, `作品 \] 改訂版 (価格取得不可)](https://example.org/book)`) || strings.Contains(got, "0円") {
 		t.Fatalf("markdown=%s", got)
 	}
