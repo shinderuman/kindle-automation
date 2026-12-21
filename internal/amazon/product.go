@@ -22,16 +22,17 @@ type Edition struct {
 
 type Product struct {
 	Edition
-	Title       string    `json:"title"`
-	Authors     []string  `json:"authors"`
-	PriceYen    *int      `json:"price_yen"`
-	Points      *int      `json:"points"`
-	HasCoupon   bool      `json:"has_coupon"`
-	Coupon      string    `json:"coupon,omitempty"`
-	ReleaseDate string    `json:"release_date,omitempty"`
-	ISBN10      string    `json:"isbn10,omitempty"`
-	ISBN13      string    `json:"isbn13,omitempty"`
-	Editions    []Edition `json:"editions"`
+	Title        string    `json:"title"`
+	Authors      []string  `json:"authors"`
+	PriceYen     *int      `json:"price_yen"`
+	PastPriceYen *int      `json:"past_price_yen"`
+	Points       *int      `json:"points"`
+	HasCoupon    bool      `json:"has_coupon"`
+	Coupon       string    `json:"coupon,omitempty"`
+	ReleaseDate  string    `json:"release_date,omitempty"`
+	ISBN10       string    `json:"isbn10,omitempty"`
+	ISBN13       string    `json:"isbn13,omitempty"`
+	Editions     []Edition `json:"editions"`
 }
 
 const (
@@ -58,6 +59,7 @@ var (
 	formatInByline  = regexp.MustCompile(`形式\s*[:：]\s*(.+)$`)
 	yenPattern      = regexp.MustCompile(`[¥￥]\s*([0-9]+(?:,[0-9]{3})*)(?:\.0+)?(?:[^0-9,.]|$)`)
 	exactYenPattern = regexp.MustCompile(`^[¥￥]\s*([0-9]+(?:,[0-9]{3})*)(?:\.0+)?$`)
+	pastYenPattern  = regexp.MustCompile(`^過去価格:\s*[¥￥]\s*([0-9]+(?:,[0-9]{3})*)$`)
 	purchasePattern = regexp.MustCompile(`[¥￥]\s*([0-9]+(?:,[0-9]{3})*)\s*で購入`)
 	pointPattern    = regexp.MustCompile(`(?i)([0-9]+(?:,[0-9]{3})*)\s*(?:pt|ポイント)`)
 	isbn10Pattern   = regexp.MustCompile(`\b(?:[0-9]-?){9}[0-9X]\b`)
@@ -199,6 +201,7 @@ func parseProduct(doc *goquery.Document) Product {
 	switch edition.Format {
 	case kindleFormat:
 		p.PriceYen = kindlePurchasePrice(doc, asin)
+		p.PastPriceYen = firstProductOfferAmount(doc.Find("#kindleALCAccordion_desktop_price_content .apex-basisprice-offscreen-label"), asin, pastYenPattern, true)
 		for _, selector := range []string{
 			"#Ebooks-desktop-KINDLE_ALC-prices #aip-buybox-display-text, #Ebooks-desktop-KINDLE_ALC-prices-loyaltyPoints, #Ebooks-mobile-KINDLE_ALC-prices-loyaltyPoints",
 			"#tmm-grid-swatch-KINDLE .slot-buyingPoints",

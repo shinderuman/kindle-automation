@@ -19,6 +19,16 @@ func TestEvaluate(t *testing.T) {
 			want: Conditions{PriceDrop: true},
 		},
 		{
+			name: "過去価格との差だけ成立する",
+			in:   Input{CurrentPrice: 299, MaxPrice: 299, PastPrice: 759, Points: 3},
+			want: Conditions{PastPriceDrop: true},
+		},
+		{
+			name: "過去価格との差が閾値未満",
+			in:   Input{CurrentPrice: 600, MaxPrice: 600, PastPrice: 750},
+			want: Conditions{},
+		},
+		{
 			name: "ポイント数だけ成立する（還元率は閾値未満）",
 			in:   Input{CurrentPrice: 2000, MaxPrice: 2000, Points: 200, Coupon: false},
 			want: Conditions{Points: true},
@@ -101,6 +111,11 @@ func TestNotificationLines(t *testing.T) {
 			},
 		},
 		{
+			name: "過去価格との差額を表示する",
+			in:   Input{CurrentPrice: 299, MaxPrice: 299, PastPrice: 759, Points: 3},
+			want: []string{"✅ 過去価格差 460円"},
+		},
+		{
 			name:       "還元率は小数第1位まで表示する",
 			in:         Input{CurrentPrice: 1000, MaxPrice: 1000, Points: 200, Coupon: false},
 			couponText: "",
@@ -159,6 +174,7 @@ func TestConditionsAny(t *testing.T) {
 	}{
 		{name: "全条件不成立はfalse", c: Conditions{}, want: false},
 		{name: "価格差単独成立はtrue", c: Conditions{PriceDrop: true}, want: true},
+		{name: "過去価格差単独成立はtrue", c: Conditions{PastPriceDrop: true}, want: true},
 		{name: "ポイント数単独成立はtrue", c: Conditions{Points: true}, want: true},
 		{name: "ポイント還元率単独成立はtrue", c: Conditions{PointRate: true}, want: true},
 		{name: "クーポン単独成立はtrue", c: Conditions{Coupon: true}, want: true},

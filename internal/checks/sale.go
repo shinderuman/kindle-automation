@@ -28,6 +28,9 @@ func (r *Runner) checkSale(ctx context.Context, asin string) error {
 		updated := book.UpdatePriceHistory(old, price, now)
 		updated.CreatedAt = old.CreatedAt
 		input := sale.Input{CurrentPrice: price.Yen(), MaxPrice: updated.MaxPrice.Yen(), Coupon: product.HasCoupon}
+		if product.PastPriceYen != nil {
+			input.PastPrice = float64(*product.PastPriceYen)
+		}
 		if product.Points != nil {
 			input.Points = *product.Points
 		}

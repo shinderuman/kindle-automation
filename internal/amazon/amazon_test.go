@@ -79,6 +79,22 @@ func TestKindleCouponTile(t *testing.T) {
 	}
 }
 
+func TestKindlePastPrice(t *testing.T) {
+	const page = `<link rel="canonical" href="/dp/B0HD6KC7MX">
+<h1 id="productTitle">作品</h1><div id="bylineInfo">形式: Kindle版</div>
+<div id="combinedBuyBox"><div id="kindleALCAccordion_desktop_price_content">
+<span class="apex-pricetopay-accessibility-label">￥299</span>
+<span class="apex-basisprice-offscreen-label">過去価格: ￥759</span></div></div>`
+	product, err := serve(200, "", page).Product(t.Context(), "B0HD6KC7MX")
+	if err != nil || product.PriceYen == nil || *product.PriceYen != 299 || product.PastPriceYen == nil || *product.PastPriceYen != 759 {
+		t.Fatalf("product=%+v error=%v", product, err)
+	}
+	product, err = serve(200, "", strings.ReplaceAll(page, "過去価格:", "参考価格:")).Product(t.Context(), "B0HD6KC7MX")
+	if err != nil || product.PastPriceYen != nil {
+		t.Fatalf("product=%+v error=%v", product, err)
+	}
+}
+
 func TestProductUsesPaidKindlePriceAfterZeroInBuyBox(t *testing.T) {
 	const page = `<link rel="canonical" href="/dp/B08VW446VD">
 <h1 id="productTitle">作品</h1><div id="bylineInfo">形式: Kindle版</div>

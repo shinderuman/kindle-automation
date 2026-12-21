@@ -11,25 +11,30 @@ type Thresholds struct {
 type Input struct {
 	CurrentPrice float64
 	MaxPrice     float64
+	PastPrice    float64
 	Points       int
 	Coupon       bool
 }
 
 type Conditions struct {
-	PriceDrop bool
-	Points    bool
-	PointRate bool
-	Coupon    bool
+	PriceDrop     bool
+	PastPriceDrop bool
+	Points        bool
+	PointRate     bool
+	Coupon        bool
 }
 
 func (c Conditions) Any() bool {
-	return c.PriceDrop || c.Points || c.PointRate || c.Coupon
+	return c.PriceDrop || c.PastPriceDrop || c.Points || c.PointRate || c.Coupon
 }
 
 func Evaluate(in Input, th Thresholds) Conditions {
 	c := Conditions{}
 	if in.MaxPrice-in.CurrentPrice >= th.SaleThreshold {
 		c.PriceDrop = true
+	}
+	if in.CurrentPrice > 0 && in.PastPrice-in.CurrentPrice >= th.SaleThreshold {
+		c.PastPriceDrop = true
 	}
 	if float64(in.Points) >= th.SaleThreshold {
 		c.Points = true
@@ -51,6 +56,9 @@ func NotificationLines(in Input, c Conditions, couponText string) []string {
 	var lines []string
 	if c.PriceDrop {
 		lines = append(lines, fmt.Sprintf("✅ 最高額との価格差 %d円", int(in.MaxPrice-in.CurrentPrice)))
+	}
+	if c.PastPriceDrop {
+		lines = append(lines, fmt.Sprintf("✅ 過去価格差 %d円", int(in.PastPrice-in.CurrentPrice)))
 	}
 	if c.Points {
 		lines = append(lines, fmt.Sprintf("✅ ポイント %dpt", in.Points))

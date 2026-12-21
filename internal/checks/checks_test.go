@@ -130,6 +130,26 @@ func TestSaleUsesPreviousPriceWhenMaxPriceIsMissing(t *testing.T) {
 	}
 }
 
+func TestSaleDetectsDiscountFromAmazonPastPrice(t *testing.T) {
+	store, keys := checkFixtures()
+	const asin = "B0HD6KC7MX"
+	store.Seed(keys.Unprocessed, `[{"ASIN":"B0HD6KC7MX","Title":"作品","CurrentPrice":299,"MaxPrice":299}]`)
+	price, pastPrice, points := 299, 759, 3
+	runner, outputs := testRunner(store, keys, testCatalog{products: map[string]amazon.Product{
+		asin: {Edition: amazon.Edition{ASIN: asin, Format: "kindle"}, PriceYen: &price, PastPriceYen: &pastPrice, Points: &points},
+	}})
+	if err := runner.Run(t.Context(), Sale); err != nil {
+		t.Fatal(err)
+	}
+	if len(outputs.messages) != 1 || !strings.Contains(outputs.messages[0], "✅ 過去価格差 460円") {
+		t.Fatalf("notifications=%v", outputs.messages)
+	}
+	got := mustObject(t, store, keys.Unprocessed)
+	if !strings.Contains(got, `"MaxPrice": 299`) || strings.Contains(got, "759") {
+		t.Fatalf("S3 book=%s", got)
+	}
+}
+
 func TestNewReleaseRequiresConfirmedAuthor(t *testing.T) {
 	store, keys := checkFixtures()
 	hit := sampleKindleHit()
