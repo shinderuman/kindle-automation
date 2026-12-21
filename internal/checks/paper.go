@@ -69,25 +69,20 @@ func (r *Runner) checkPaperBook(ctx context.Context, asin string) error {
 		if err != nil || !known.PaperBookExists {
 			return err
 		}
-		if _, pending := r.journal.state.Pending[kindle.ASIN]; pending {
-			return errors.Join(failures...)
-		}
 		if known.Unprocessed != nil && sameReleaseDay(known.Unprocessed.ReleaseDate, release) {
-			return r.finishCandidate(kindle.ASIN, &source, *known.Unprocessed)
+			return r.paper.DeleteChecked(ctx, sources)
 		}
-		seen := known.NotifiedExists || r.journal.state.Seen[kindle.ASIN]
-		if known.Upcoming != nil && sameReleaseDay(known.Upcoming.ReleaseDate, release) {
-			if seen {
-				return r.finishCandidate(kindle.ASIN, &source, *known.Upcoming)
+		if known.NotifiedExists {
+			return r.paper.DeleteChecked(ctx, sources)
+		}
+		if known.Upcoming != nil {
+			if sameReleaseDay(known.Upcoming.ReleaseDate, release) {
+				selected = *known.Upcoming
+				break
 			}
-			return r.startCandidate(ctx, kindle.ASIN, candidateWork{Kind: PaperToKindle, Paper: &source})
+			continue
 		}
-		if known.Upcoming != nil && !seen {
-			if err := r.finishCandidate(kindle.ASIN, nil, *known.Upcoming); err != nil {
-				return err
-			}
-		}
-		if known.Unprocessed != nil || known.Upcoming != nil || seen {
+		if known.Unprocessed != nil {
 			continue
 		}
 		if kindle.PriceYen == nil || *kindle.PriceYen <= 0 {
@@ -101,53 +96,24 @@ func (r *Runner) checkPaperBook(ctx context.Context, asin string) error {
 	if selected.ASIN == "" {
 		return errors.Join(failures...)
 	}
-	current, exists, err := r.paper.Record(ctx, asin)
-	if err != nil || !exists {
+	current, err := r.paper.RecordsForASIN(ctx, asin)
+	if err != nil || len(current) == 0 {
 		return err
 	}
-	if !current.Matches(source) {
+	if !slices.EqualFunc(current, sources, storage.BookRecord.Matches) {
 		return storage.ErrTargetChanged
 	}
-	return r.saveCandidate(ctx, selected, candidateWork{Kind: PaperToKindle, Paper: &source})
-}
-
-func (r *Runner) paperQueue(ctx context.Context) ([]book.KindleBook, error) {
-	records, err := r.paper.Records(ctx)
+	saved, inserted, err := r.saveCandidate(ctx, selected)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var confirmed map[string][]time.Time
-	var queue []book.KindleBook
-	for _, record := range records {
-		match, exists := r.journal.state.PaperMatches[record.Book.ASIN]
-		if exists && match.Source.Matches(record) {
-			if confirmed == nil {
-				confirmed, err = r.savedKindleReleaseDays(ctx)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if slices.ContainsFunc(confirmed[match.KindleASIN], func(day time.Time) bool {
-				return sameReleaseDay(day, match.ReleaseDate)
-			}) {
-				continue
-			}
+	if inserted {
+		paperLine := "📕 紙書籍(価格取得不可): " + source.Book.URL
+		if source.Book.CurrentPrice.Valid() {
+			paperLine = fmt.Sprintf("📕 紙書籍(%.0f円): %s", source.Book.CurrentPrice.Yen(), source.Book.URL)
 		}
-		queue = append(queue, record.Book)
+		r.notifyCandidate(ctx, saved.ASIN, fmt.Sprintf("📚 新刊予定があります: %s\n%s\n📱 電子書籍(%.0f円): %s",
+			saved.Title, paperLine, saved.CurrentPrice.Yen(), saved.URL))
 	}
-	return book.DedupBooks(queue), nil
-}
-
-func (r *Runner) savedKindleReleaseDays(ctx context.Context) (map[string][]time.Time, error) {
-	dates := make(map[string][]time.Time)
-	for _, list := range []*storage.BookFileStore{r.upcoming, r.tracked} {
-		books, err := list.Books(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, kindle := range book.DedupBooks(books) {
-			dates[kindle.ASIN] = append(dates[kindle.ASIN], kindle.ReleaseDate)
-		}
-	}
-	return dates, nil
+	return r.paper.DeleteChecked(ctx, sources)
 }

@@ -47,7 +47,7 @@ func ObjectKeys() Keys {
 
 type Catalog interface {
 	Product(context.Context, string) (amazon.Product, error)
-	Search(context.Context, string, string) ([]amazon.SearchHit, error)
+	Search(context.Context, string) ([]amazon.SearchHit, error)
 }
 
 type Notifier interface {
@@ -64,7 +64,6 @@ type Runner struct {
 	notified *storage.BookFileStore
 	upcoming *storage.BookFileStore
 	known    *storage.KnownStateQuerier
-	journal  *CandidateJournal
 	notify   Notifier
 	gist     gist.GistUpdater
 	tag      string
@@ -111,7 +110,7 @@ func LoadKeywords(ctx context.Context, store storage.ObjectStore, key string) ([
 }
 
 func New(store storage.ObjectStore, keys Keys, catalog Catalog, settings config.CheckerConfigs, keywords []string,
-	notifier Notifier, updater gist.GistUpdater, partnerTag string, logger *slog.Logger, journal *CandidateJournal) *Runner {
+	notifier Notifier, updater gist.GistUpdater, partnerTag string, logger *slog.Logger) *Runner {
 	runner := &Runner{
 		catalog: catalog, config: settings, keywords: keywords, tag: partnerTag, notify: notifier, gist: updater,
 		tracked:  storage.NewBookFileStore(store, keys.Unprocessed),
@@ -120,7 +119,7 @@ func New(store storage.ObjectStore, keys Keys, catalog Catalog, settings config.
 		notified: storage.NewBookFileStore(store, keys.Notified),
 		upcoming: storage.NewBookFileStore(store, keys.Upcoming),
 
-		logger: logger, now: time.Now, journal: journal,
+		logger: logger, now: time.Now,
 	}
 	runner.known = storage.NewKnownStateQuerier(store, keys.Notified, runner.upcoming, keys.Unprocessed, keys.Paper)
 	return runner
@@ -140,23 +139,6 @@ func Enabled(settings config.CheckerConfigs, kind Kind) bool {
 
 func (r *Runner) Run(ctx context.Context, kind Kind) error {
 	var failures []error
-	var resumedPaper map[string]bool
-	if kind == NewRelease || kind == PaperToKindle {
-		if r.journal == nil {
-			return fmt.Errorf("candidate journal is required for %s", kind)
-		}
-		unlock, err := r.journal.lock(ctx)
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		if err := r.journal.load(); err != nil {
-			return err
-		}
-		if err := r.rememberNotified(ctx); err != nil {
-			return err
-		}
-	}
 	var list []string
 	var check func(context.Context, string) error
 	switch kind {
@@ -174,21 +156,20 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 		if err != nil {
 			return errors.Join(append(failures, err)...)
 		}
-		for _, author := range book.DedupAuthors(authors) {
+		authors = book.DedupAuthors(authors)
+		for _, author := range authors {
 			list = append(list, author.Name)
 		}
-		_, failures = r.resumeCandidates(ctx, kind, list)
 		details := make(map[string]amazon.Product)
 		check = func(ctx context.Context, author string) error {
-			return r.checkAuthor(ctx, author, list, details)
+			return r.checkAuthor(ctx, author, authors, details)
 		}
 	case PaperToKindle:
-		resumedPaper, failures = r.resumeCandidates(ctx, kind, nil)
-		targets, err := r.paperQueue(ctx)
+		targets, err := r.paper.Books(ctx)
 		if err != nil {
 			return errors.Join(append(failures, err)...)
 		}
-		for _, b := range targets {
+		for _, b := range book.DedupBooks(targets) {
 			list = append(list, b.ASIN)
 		}
 		check = r.checkPaperBook
@@ -197,7 +178,7 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 	}
 	handled := 0
 	for _, item := range list {
-		if item == "" || resumedPaper[item] {
+		if item == "" {
 			continue
 		}
 		if ctx.Err() != nil {
@@ -215,10 +196,6 @@ func (r *Runner) Run(ctx context.Context, kind Kind) error {
 		return errors.Join(append(failures, ctx.Err())...)
 	}
 	failures = append(failures, r.refreshGist(ctx, kind))
-	if kind == NewRelease && r.config.PaperToKindleChecker.GistID != "" &&
-		r.config.PaperToKindleChecker.GistFilename != "" {
-		failures = append(failures, r.refreshGist(ctx, PaperToKindle))
-	}
 	r.logger.Info("check_finished", "check", kind, "processed", handled)
 	return errors.Join(failures...)
 }
@@ -241,7 +218,7 @@ func (r *Runner) refreshGist(ctx context.Context, kind Kind) error {
 			books, err = r.tracked.Books(ctx)
 		case PaperToKindle:
 			id, filename = r.config.PaperToKindleChecker.GistID, r.config.PaperToKindleChecker.GistFilename
-			books, err = r.paperQueue(ctx)
+			books, err = r.paper.Books(ctx)
 		default:
 			return fmt.Errorf("unknown Gist %q", kind)
 		}

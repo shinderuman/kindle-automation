@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/joho/godotenv"
 
+	"github.com/shinderuman/kindle-automation/internal/amazon"
 	"github.com/shinderuman/kindle-automation/internal/checks"
 	"github.com/shinderuman/kindle-automation/internal/gist"
 	"github.com/shinderuman/kindle-automation/internal/logging"
@@ -75,13 +75,7 @@ func (c commands) executeCheck(ctx context.Context, kind checks.Kind,
 	if err != nil {
 		return fmt.Errorf("find checker state directory: %w", err)
 	}
-	bucketID := sha256.Sum256([]byte(env["S3_BUCKET"]))
-	path := filepath.Join(dir, "kindle-automation", fmt.Sprintf("candidates-%x.json", bucketID))
-	journal := checks.NewCandidateJournal(path)
 	updater := c.services.newGist(env["GITHUB_TOKEN"])
-	if settings.PaperGistError != nil {
-		logger.Warn("paper_gist_config_invalid", "error", settings.PaperGistError)
-	}
 	var keywords []string
 	if kind == checks.NewRelease {
 		keywords, err = checks.LoadKeywords(ctx, store, keys.Excluded)
@@ -100,7 +94,20 @@ func (c commands) executeCheck(ctx context.Context, kind checks.Kind,
 		return fmt.Errorf("MASTODON_SERVER must be an HTTPS URL without user info, query, or fragment")
 	}
 	notifier := c.services.newNotifier(env, logger)
-	runner := checks.New(store, keys, c.amazonCatalog(stderr), settings, keywords, notifier, updater, env["AMAZON_PARTNER_TAG"], logger, journal)
+	if c.catalog == nil {
+		client := amazon.NewClient()
+		defer client.Close()
+		if err := client.LoadAgeSession(filepath.Join(dir, "kindle-automation", "amazon-age.json")); err != nil {
+			fmt.Fprintln(stderr, err)
+		}
+		if kind == checks.NewRelease {
+			if err := client.StartSearch(ctx); err != nil {
+				return err
+			}
+		}
+		c.catalog = client
+	}
+	runner := checks.New(store, keys, c.amazonCatalog(stderr), settings, keywords, notifier, updater, env["AMAZON_PARTNER_TAG"], logger)
 	return runner.Run(ctx, kind)
 }
 

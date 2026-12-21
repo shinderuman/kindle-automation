@@ -19,110 +19,109 @@ var (
 	authorRole = regexp.MustCompile(`[（(][^)）]*[)）]`)
 )
 
-func (r *Runner) checkAuthor(ctx context.Context, author string, trackedAuthors []string, details map[string]amazon.Product) error {
+func (r *Runner) checkAuthor(ctx context.Context, author string, trackedAuthors []book.Author, details map[string]amazon.Product) error {
+	hits, err := r.catalog.Search(ctx, author)
+	if err != nil {
+		return err
+	}
 	var failures []error
-	completed := make(map[string]bool)
-	for _, scope := range []string{"kindle", "books"} {
-		hits, err := r.catalog.Search(ctx, author, scope)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("%s search: %w", scope, err))
-			if amazon.AccessRestricted(err) {
-				break
-			}
+	for _, hit := range hits {
+		if ctx.Err() != nil {
+			return errors.Join(append(failures, ctx.Err())...)
+		}
+		if hit.Position > 10 || hit.Format != "kindle" {
 			continue
 		}
-		for _, hit := range hits {
-			if ctx.Err() != nil {
-				return errors.Join(append(failures, ctx.Err())...)
-			}
-			if scope == "kindle" && hit.Position > 10 || completed[hit.ASIN] {
-				continue
-			}
-			err := r.checkReleaseCandidate(ctx, author, trackedAuthors, hit, details)
-			_, completed[hit.ASIN] = details[hit.ASIN]
-			if err != nil {
-				failures = append(failures, fmt.Errorf("%s: %w", hit.ASIN, err))
-				if amazon.AccessRestricted(err) {
-					return errors.Join(failures...)
-				}
+		if err := r.checkReleaseCandidate(ctx, author, trackedAuthors, hit, details); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", hit.ASIN, err))
+			if amazon.AccessRestricted(err) {
+				return errors.Join(failures...)
 			}
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, trackedAuthors []string, hit amazon.SearchHit, details map[string]amazon.Product) error {
+func (r *Runner) checkReleaseCandidate(ctx context.Context, author string, trackedAuthors []book.Author, hit amazon.SearchHit, details map[string]amazon.Product) error {
 	candidate, verified := details[hit.ASIN]
-	if !verified && !hit.LinkedEdition {
-		if r.excludesTitle(hit.Title) || len(hit.Authors) > 0 && !authorMatches(author, hit.Authors) {
+	now := r.now()
+	if !verified {
+		if r.excludesTitle(hit.Title) || !authorMatches(author, hit.Authors) {
 			return nil
 		}
-		if hit.Format == "paper" {
-			exists, err := r.paper.Exists(ctx, hit.ASIN)
-			if err != nil || exists {
-				return err
+		if hit.PriceYen != nil && *hit.PriceYen <= r.config.NewReleaseChecker.MinPrice {
+			return nil
+		}
+		if date, err := time.Parse(time.DateOnly, hit.ReleaseDate); err == nil && !releaseDayJST(date).After(now) {
+			newer := false
+			for _, tracked := range trackedAuthors {
+				if authorMatches(tracked.Name, hit.Authors) && releaseDayJST(date).After(releaseDayJST(tracked.LatestReleaseDate)) {
+					newer = true
+					break
+				}
+			}
+			if !newer {
+				return nil
 			}
 		}
-	}
-	if !verified {
 		var err error
 		candidate, err = r.catalog.Product(ctx, hit.ASIN)
+		if errors.Is(err, amazon.ErrSeriesPage) {
+			r.logger.Info("series_page", "asin", hit.ASIN)
+			return nil
+		}
 		if err != nil {
 			return err
 		}
 		details[hit.ASIN] = candidate
 	}
-	if !authorMatches(author, candidate.Authors) || r.excludesTitle(candidate.Title) {
+	if candidate.Format != "kindle" || !authorMatches(author, candidate.Authors) || r.excludesTitle(candidate.Title) {
 		return nil
 	}
-	if candidate.Format != "paper" && candidate.Format != "kindle" {
-		return nil
-	}
-	price := book.UnknownPrice()
-	if candidate.PriceYen != nil {
-		if *candidate.PriceYen <= r.config.NewReleaseChecker.MinPrice {
-			return nil
-		}
-		price = book.NewPrice(float64(*candidate.PriceYen))
-	}
-	if candidate.Format == "kindle" && !price.Valid() {
+	if candidate.PriceYen == nil {
 		return fmt.Errorf("purchase price unavailable for Kindle edition")
 	}
+	if *candidate.PriceYen <= r.config.NewReleaseChecker.MinPrice {
+		return nil
+	}
+	price := book.NewPrice(float64(*candidate.PriceYen))
 	date, err := time.Parse(time.DateOnly, candidate.ReleaseDate)
 	if err != nil {
 		return fmt.Errorf("release date unavailable")
 	}
-	now := r.now()
 	record := r.bookRecord(candidate, date, price, now)
-	if candidate.Format == "paper" {
-		cutoff := releaseDayJST(now).AddDate(0, 0, -7)
-		if !releaseDayJST(date).After(cutoff) {
-			return nil
-		}
-		_, err := r.paper.InsertIfMissing(ctx, record)
-		return err
-	}
 	var tracked []string
-	for _, name := range trackedAuthors {
-		if !authorMatches(name, candidate.Authors) {
+	for i, trackedAuthor := range trackedAuthors {
+		if !authorMatches(trackedAuthor.Name, candidate.Authors) {
 			continue
 		}
-		_, exists, err := r.authors.ApplyLatestRelease(ctx, name, date, record.Title, book.CleanURL(record.URL))
+		changed, exists, err := r.authors.ApplyLatestRelease(ctx, trackedAuthor.Name, date, record.Title, book.CleanURL(record.URL))
 		if err != nil {
 			return err
 		}
+		if changed {
+			trackedAuthors[i].LatestReleaseDate = date
+		}
 		if exists {
-			tracked = append(tracked, name)
+			tracked = append(tracked, trackedAuthor.Name)
 		}
 	}
 	wasNotified, err := r.notified.ApplyRetentionAndExists(ctx, record.ASIN, now)
 	if err != nil {
 		return err
 	}
-	if len(tracked) == 0 || wasNotified || r.journal.state.Seen[record.ASIN] || !releaseDayJST(date).After(now) {
+	if len(tracked) == 0 || wasNotified || !releaseDayJST(date).After(now) {
 		return nil
 	}
-	return r.saveCandidate(ctx, record, candidateWork{Kind: NewRelease, Authors: tracked})
+	saved, inserted, err := r.saveCandidate(ctx, record)
+	if err != nil {
+		return err
+	}
+	if inserted {
+		r.notifyCandidate(ctx, saved.ASIN, fmt.Sprintf("📚 新刊予定があります: %s\n作者: %s\n発売日: %s\nASIN: %s\n%s",
+			saved.Title, tracked[0], saved.ReleaseDate.Format(time.DateOnly), saved.ASIN, saved.URL))
+	}
+	return nil
 }
 
 func releaseDayJST(date time.Time) time.Time {

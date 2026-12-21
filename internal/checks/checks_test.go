@@ -16,12 +16,16 @@ import (
 )
 
 type testCatalog struct {
-	products   map[string]amazon.Product
-	hits       map[string][]amazon.SearchHit
-	authorHits map[string]map[string][]amazon.SearchHit
+	products      map[string]amazon.Product
+	productErrors map[string]error
+	hits          []amazon.SearchHit
+	authorHits    map[string][]amazon.SearchHit
 }
 
 func (c testCatalog) Product(_ context.Context, asin string) (amazon.Product, error) {
+	if err := c.productErrors[asin]; err != nil {
+		return amazon.Product{}, err
+	}
 	product, ok := c.products[asin]
 	if !ok {
 		return amazon.Product{}, errors.New("missing test product " + asin)
@@ -29,11 +33,11 @@ func (c testCatalog) Product(_ context.Context, asin string) (amazon.Product, er
 	return product, nil
 }
 
-func (c testCatalog) Search(_ context.Context, author, scope string) ([]amazon.SearchHit, error) {
+func (c testCatalog) Search(_ context.Context, author string) ([]amazon.SearchHit, error) {
 	if c.authorHits != nil {
-		return c.authorHits[author][scope], nil
+		return c.authorHits[author], nil
 	}
-	return c.hits[scope], nil
+	return c.hits, nil
 }
 
 type testOutputs struct {
@@ -71,7 +75,7 @@ func testRunner(store storage.ObjectStore, keys Keys, catalog testCatalog) (*Run
 		PaperToKindleChecker: config.PaperToKindleCheckerConfig{Enabled: true, GistID: "paper", GistFilename: "paper.md"},
 	}
 	runner := New(store, keys, catalog, settings, []string{"除外"}, outputs, outputs, "test-22",
-		slog.New(slog.NewTextHandler(io.Discard, nil)), NewCandidateJournal(""))
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	runner.now = func() time.Time { return time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC) }
 	return runner, outputs
 }
@@ -133,7 +137,7 @@ func TestNewReleaseRequiresConfirmedAuthor(t *testing.T) {
 	product := catalog.products[hit.ASIN]
 	product.Authors = []string{"別の著者"}
 	catalog.products[hit.ASIN] = product
-	catalog.hits = map[string][]amazon.SearchHit{"kindle": {hit}}
+	catalog.hits = []amazon.SearchHit{hit}
 	runner, out := testRunner(store, keys, catalog)
 	before := mustObject(t, store, keys.Authors)
 	if err := runner.Run(t.Context(), NewRelease); err != nil {
@@ -144,11 +148,11 @@ func TestNewReleaseRequiresConfirmedAuthor(t *testing.T) {
 	}
 }
 
-func TestNewReleaseSkipsRemovedAuthorOnResume(t *testing.T) {
+func TestNewReleaseSkipsRemovedAuthorOnRetry(t *testing.T) {
 	store, keys := checkFixtures()
 	hit := sampleKindleHit()
 	catalog := confirmedHitCatalog(hit)
-	catalog.hits = map[string][]amazon.SearchHit{"kindle": {hit}}
+	catalog.hits = []amazon.SearchHit{hit}
 	runner, out := testRunner(&failPutOnce{ObjectStore: store, key: keys.Notified}, keys, catalog)
 	if err := runner.Run(t.Context(), NewRelease); err == nil {
 		t.Fatal("missing Notified write error")
@@ -157,8 +161,8 @@ func TestNewReleaseSkipsRemovedAuthorOnResume(t *testing.T) {
 	if err := runner.Run(t.Context(), NewRelease); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustObject(t, store, keys.Notified); got != "[]" || len(out.messages) != 0 || len(runner.journal.state.Pending) != 0 {
-		t.Fatalf("notified=%s messages=%v pending=%v", got, out.messages, runner.journal.state.Pending)
+	if got := mustObject(t, store, keys.Notified); got != "[]" || len(out.messages) != 0 {
+		t.Fatalf("notified=%s messages=%v", got, out.messages)
 	}
 }
 
@@ -166,7 +170,7 @@ func TestNewReleaseDoesNotQueueKindleOnReleaseDayInJST(t *testing.T) {
 	store, keys := checkFixtures()
 	hit := sampleKindleHit()
 	catalog := confirmedHitCatalog(hit)
-	catalog.hits = map[string][]amazon.SearchHit{"kindle": {hit}}
+	catalog.hits = []amazon.SearchHit{hit}
 	runner, out := testRunner(store, keys, catalog)
 	runner.now = func() time.Time { return time.Date(2026, 12, 18, 0, 0, 0, 0, jst) }
 	if err := runner.Run(t.Context(), NewRelease); err != nil {
@@ -178,26 +182,7 @@ func TestNewReleaseDoesNotQueueKindleOnReleaseDayInJST(t *testing.T) {
 	}
 }
 
-func TestNewReleaseChecksBooksBeyondFirstTenResults(t *testing.T) {
-	store, keys := checkFixtures()
-	const asin = "B0GT2KKGD7"
-	paper := amazon.Product{
-		Edition: amazon.Edition{ASIN: asin, Format: "paper"}, Title: "紙の新刊",
-		Authors: []string{"篠浦知螺"}, ReleaseDate: "2026-12-18",
-	}
-	runner, out := testRunner(store, keys, testCatalog{
-		products: map[string]amazon.Product{asin: paper},
-		hits:     map[string][]amazon.SearchHit{"books": {{Edition: paper.Edition, Title: paper.Title, Position: 11}}},
-	})
-	if err := runner.Run(t.Context(), NewRelease); err != nil {
-		t.Fatal(err)
-	}
-	if got := mustObject(t, store, keys.Paper); !strings.Contains(got, asin) || len(out.messages) != 0 {
-		t.Fatalf("paper=%s notifications=%v", got, out.messages)
-	}
-}
-
-func TestNewReleaseUsesBothSearchDepartmentsAndPreservesS3Contracts(t *testing.T) {
+func TestNewReleaseLeavesPaperListAndGistUntouched(t *testing.T) {
 	store, keys := checkFixtures()
 	price := 773
 	authors := []string{"篠浦 知螺"}
@@ -208,11 +193,9 @@ func TestNewReleaseUsesBothSearchDepartmentsAndPreservesS3Contracts(t *testing.T
 	paper := amazon.Product{Edition: amazon.Edition{ASIN: "B0GT2KKGD7", Format: "paper"},
 		Title: "紙の本", Authors: authors, ReleaseDate: "2026-12-12"}
 	catalog := confirmedHitCatalog(kindle)
-	catalog.products[paper.ASIN] = paper
-	catalog.hits = map[string][]amazon.SearchHit{
-		"kindle": {kindle},
-		"books":  {kindle, {Edition: paper.Edition, Title: paper.Title, Authors: authors}},
-	}
+	const existingPaper = `[{"ASIN":"4040765451","Title":"登録済みの紙書籍"}]`
+	store.Seed(keys.Paper, existingPaper)
+	catalog.hits = []amazon.SearchHit{kindle, {Edition: paper.Edition, Title: paper.Title, Authors: authors}, {Edition: amazon.Edition{ASIN: "4253021468", Format: "paper"}, Title: "別の紙書籍", Authors: authors}}
 	runner, outputs := testRunner(store, keys, catalog)
 	for range 2 {
 		if err := runner.Run(context.Background(), NewRelease); err != nil {
@@ -225,12 +208,12 @@ func TestNewReleaseUsesBothSearchDepartmentsAndPreservesS3Contracts(t *testing.T
 			t.Errorf("unexpected %s: %s", key, body)
 		}
 	}
-	if body := mustObject(t, store, keys.Paper); !strings.Contains(body, paper.ASIN) || !strings.Contains(body, `"CurrentPrice": 0`) {
-		t.Errorf("paper candidate not saved: %s", body)
+	if body := mustObject(t, store, keys.Paper); body != existingPaper {
+		t.Errorf("paper list changed: %s", body)
 	}
 	authorBody := mustObject(t, store, keys.Authors)
 	if !strings.Contains(authorBody, `"Custom": "keep"`) || !strings.Contains(authorBody, kindle.ASIN) ||
-		strings.Contains(authorBody, "tag=") || len(outputs.messages) != 1 || len(outputs.published) != 2 {
+		strings.Contains(authorBody, "tag=") || len(outputs.messages) != 1 || len(outputs.published) != 1 || outputs.published["paper"] != "" {
 		t.Errorf("wrong authors or outputs: %s, %+v", authorBody, outputs)
 	}
 	if got := mustObject(t, store, keys.Unprocessed); got != "[]" {
@@ -245,7 +228,7 @@ func TestNewReleaseKeepsManuallyRemovedUpcomingCandidateRemoved(t *testing.T) {
 	hit := amazon.SearchHit{Edition: amazon.Edition{ASIN: asin, Format: "kindle"},
 		Title: "新刊", Authors: []string{"篠浦知螺"}, ReleaseDate: "2026-12-18", PriceYen: &price}
 	catalog := confirmedHitCatalog(hit)
-	catalog.hits = map[string][]amazon.SearchHit{"kindle": {hit}}
+	catalog.hits = []amazon.SearchHit{hit}
 	runner, outputs := testRunner(store, keys, catalog)
 	if err := runner.Run(t.Context(), NewRelease); err != nil {
 		t.Fatal(err)
@@ -274,7 +257,7 @@ func (s *failPutOnce) Put(ctx context.Context, key string, data []byte, opts sto
 	return s.ObjectStore.Put(ctx, key, data, opts)
 }
 
-func TestPaperConversionReconcilesPartialS3WriteAndKeepsSource(t *testing.T) {
+func TestPaperConversionRetriesS3WriteAndRemovesSource(t *testing.T) {
 	store, keys := checkFixtures()
 	store.Seed(keys.Paper, `[{"ASIN":"B0GT2KKGD7","Title":"紙の本","ReleaseDate":"2026-12-18T00:00:00Z","CurrentPrice":0,"URL":"https://www.amazon.co.jp/dp/B0GT2KKGD7"}]`)
 	paperPrice, kindlePrice := 814, 773
@@ -284,8 +267,8 @@ func TestPaperConversionReconcilesPartialS3WriteAndKeepsSource(t *testing.T) {
 		Title: "別の版", ReleaseDate: "2026-12-17", PriceYen: &kindlePrice}
 	paper := amazon.Product{Edition: amazon.Edition{ASIN: "B0GT2KKGD7", Format: "paper"},
 		Title: "紙の本", PriceYen: &paperPrice, Editions: []amazon.Edition{earlier.Edition, kindle.Edition}}
-	runner, outputs := testRunner(&failPutOnce{ObjectStore: store, key: keys.Notified}, keys,
-		testCatalog{products: map[string]amazon.Product{paper.ASIN: paper, earlier.ASIN: earlier, kindle.ASIN: kindle}})
+	catalog := testCatalog{products: map[string]amazon.Product{paper.ASIN: paper, earlier.ASIN: earlier, kindle.ASIN: kindle}}
+	runner, outputs := testRunner(&failPutOnce{ObjectStore: store, key: keys.Notified}, keys, catalog)
 	if err := runner.Run(context.Background(), PaperToKindle); err == nil {
 		t.Fatal("partial write succeeded")
 	}
@@ -294,11 +277,12 @@ func TestPaperConversionReconcilesPartialS3WriteAndKeepsSource(t *testing.T) {
 		strings.Contains(mustObject(t, store, keys.Notified), kindle.ASIN) || len(outputs.messages) != 0 {
 		t.Fatalf("source or output state is wrong: %+v", outputs)
 	}
+	runner, outputs = testRunner(store, keys, catalog)
 	if err := runner.Run(context.Background(), PaperToKindle); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustObject(t, store, keys.Paper); !strings.Contains(got, paper.ASIN) || !strings.Contains(got, `"CurrentPrice": 814`) {
-		t.Errorf("paper source or its confirmed price missing: %s", got)
+	if got := mustObject(t, store, keys.Paper); got != "[]" {
+		t.Errorf("converted paper source remains: %s", got)
 	}
 	if content := mustObject(t, store, keys.Upcoming); !strings.Contains(content, kindle.ASIN) || strings.Contains(content, earlier.ASIN) ||
 		!strings.Contains(mustObject(t, store, keys.Notified), kindle.ASIN) ||

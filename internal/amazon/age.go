@@ -50,6 +50,7 @@ func (j amazonCookieJar) SetCookies(origin *url.URL, cookies []*http.Cookie) {
 
 func (c *Client) LoadAgeSession(file string) error {
 	c.ageSessionFile = file
+	c.ageSessionLoaded = false
 	data, err := os.ReadFile(file)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -77,6 +78,7 @@ func (c *Client) LoadAgeSession(file string) error {
 		}
 	}
 	c.http.Jar.SetCookies(origin, cookies)
+	c.ageSessionLoaded = true
 	return nil
 }
 
@@ -150,16 +152,20 @@ func (c *Client) ConfirmAge(ctx context.Context, asin string, verification *AgeV
 			saved.BrowserID = cookie.Value
 		}
 	}
-	if saved.SessionID == "" || saved.BrowserID == "" || saved.Token == "" || !saved.Expires.After(time.Now()) {
-		return Product{}, fmt.Errorf("no reusable age session was issued by Amazon")
-	}
-	product, err := c.Product(ctx, asin)
+	product, err := c.product(ctx, asin)
 	if err != nil {
 		return Product{}, err
+	}
+	if saved.Token == "" {
+		return product, nil
+	}
+	if saved.SessionID == "" || saved.BrowserID == "" || !saved.Expires.After(time.Now()) {
+		return Product{}, fmt.Errorf("no reusable age session was issued by Amazon")
 	}
 	if err := saveAgeSession(c.ageSessionFile, saved); err != nil {
 		return Product{}, err
 	}
+	c.ageSessionLoaded = true
 	return product, nil
 }
 

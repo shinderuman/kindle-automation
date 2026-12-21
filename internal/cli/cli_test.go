@@ -15,7 +15,7 @@ import (
 
 type stubCatalog struct {
 	product func(context.Context, string) (amazon.Product, error)
-	search  func(context.Context, string, string) ([]amazon.SearchHit, error)
+	search  func(context.Context, string) ([]amazon.SearchHit, error)
 	confirm func(context.Context, string, *amazon.AgeVerification) (amazon.Product, error)
 }
 
@@ -23,8 +23,8 @@ func (s stubCatalog) Product(ctx context.Context, asin string) (amazon.Product, 
 	return s.product(ctx, asin)
 }
 
-func (s stubCatalog) Search(ctx context.Context, author, scope string) ([]amazon.SearchHit, error) {
-	return s.search(ctx, author, scope)
+func (s stubCatalog) Search(ctx context.Context, author string) ([]amazon.SearchHit, error) {
+	return s.search(ctx, author)
 }
 
 func (s stubCatalog) ConfirmAge(ctx context.Context, asin string, verification *amazon.AgeVerification) (amazon.Product, error) {

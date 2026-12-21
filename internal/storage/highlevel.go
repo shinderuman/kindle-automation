@@ -147,15 +147,22 @@ func (s *BookFileStore) ApplyRetentionAndExists(ctx context.Context, asin string
 	return exists, err
 }
 
-func (s *BookFileStore) Delete(ctx context.Context, asin string) error {
+func (s *BookFileStore) DeleteChecked(ctx context.Context, checked []BookRecord) error {
+	if len(checked) == 0 {
+		return nil
+	}
+	asin := checked[0].Book.ASIN
 	return mutateBooks(ctx, s.store, s.key, defaultMergeRetries, func(records []BookRecord) ([]BookRecord, error) {
-		kept := make([]BookRecord, 0, len(records))
-		for _, r := range records {
-			if r.Book.ASIN != asin {
-				kept = append(kept, r)
-			}
+		current := bookRecordsForASIN(records, asin)
+		if len(current) == 0 {
+			return records, nil
 		}
-		return kept, nil
+		if !slices.EqualFunc(current, checked, BookRecord.Matches) {
+			return nil, ErrTargetChanged
+		}
+		return slices.DeleteFunc(records, func(record BookRecord) bool {
+			return record.Book.ASIN == asin
+		}), nil
 	})
 }
 

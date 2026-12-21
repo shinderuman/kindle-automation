@@ -17,8 +17,17 @@ type testTransport func(*http.Request) (*http.Response, error)
 
 func (f testTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
+func TestProductDistinguishesSeriesPageFromMissingBookTitle(t *testing.T) {
+	const page = `<div id="series-common-atf"></div><div id="series-childAsin-list"></div>`
+	_, err := serve(200, "", page).Product(t.Context(), "B0HMJDYLV8")
+	if !errors.Is(err, ErrSeriesPage) {
+		t.Fatalf("error=%v", err)
+	}
+}
+
 func serve(status int, path, body string) *Client {
 	client := NewClient()
+	client.searchPage = client.fetchOnce
 	client.http.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
 		final := req.Clone(req.Context())
 		if path != "" {
@@ -154,13 +163,15 @@ func TestSearchKeepsMixedEditionsAndParsesFutureKindlePrice(t *testing.T) {
 <div data-cy="title-recipe"><h2>作品</h2><div class="a-row"><a class="a-size-base">篠浦 知螺</a></div>
 <span class="a-size-base a-color-secondary a-text-normal">2026/12/18</span></div>
 <a href="/dp/B0GT2KKGD7">コミック (紙)</a><a href="/dp/B0HH8R286V">Kindle版 (電子書籍)</a>
-<span data-csa-c-buying-option-type="KINDLE_ALC" data-csa-c-asin="B0HH8R286V" data-csa-c-price-to-pay="773.0"></span></div>
-<div data-component-type="s-search-result" data-asin="4040765451"><h2>別の作品</h2>
+<a aria-describedby="price-link" href="/dp/B0HH8R286V"><span class="a-price"><span class="a-offscreen">￥773</span></span></a></div>
+<div data-component-type="s-search-result" data-asin="B0GT2KKGD7"><div data-cy="title-recipe"><h2>紙の作品</h2></div>
+<a href="/dp/B0GT2KKGD7">コミック (紙)</a></div>
+<div data-component-type="s-search-result" data-asin="4040765451"><div data-cy="title-recipe"><h2>別の作品</h2></div>
 <a href="/dp/4040765451">単行本</a></div></div>`
 	client := serve(200, "", page)
 	transport := client.http.Transport
 	client.http.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
-		const want = "k=%E7%AF%A0%E6%B5%A6%20%E7%9F%A5%E8%9E%BA&i=stripbooks&s=date-desc-rank"
+		const want = "k=%E7%AF%A0%E6%B5%A6%20%E7%9F%A5%E8%9E%BA&i=digital-text&rh=n%3A2250738051&s=date-desc-rank"
 		if req.URL.RawQuery != want {
 			t.Errorf("raw query = %q, want %q", req.URL.RawQuery, want)
 		}
@@ -169,7 +180,7 @@ func TestSearchKeepsMixedEditionsAndParsesFutureKindlePrice(t *testing.T) {
 		}
 		return transport.RoundTrip(req)
 	})
-	hits, err := client.Search(context.Background(), "篠浦 知螺", "books")
+	hits, err := client.Search(context.Background(), "篠浦 知螺")
 	if err != nil || len(hits) != 3 {
 		t.Fatalf("hits = %+v, error = %v", hits, err)
 	}
@@ -181,63 +192,20 @@ func TestSearchKeepsMixedEditionsAndParsesFutureKindlePrice(t *testing.T) {
 	}
 }
 
-func TestSearchKeepsUnattributedPricesOffThePrimaryEdition(t *testing.T) {
-	const page = `<div class="s-main-slot"><div data-component-type="s-search-result" data-asin="B0GT2KKGD7">
-<h2>作品</h2><span data-csa-c-buying-option-type="KINDLE_ALC" data-csa-c-price-to-pay="773"></span>
-<span data-csa-c-buying-option-type="KINDLE_ALC" data-csa-c-asin="B0HH8R286V" data-csa-c-price-to-pay="899"></span>
-</div><div data-component-type="s-search-result" data-asin="B0HN1P7RV5"><h2>別の作品</h2>
-<a href="/dp/B0HN1P7RV5">Kindle版</a>
-<span data-csa-c-buying-option-type="KINDLE_ALC" data-csa-c-asin="B0HH8R286V" data-csa-c-price-to-pay="899"></span>
-</div></div>`
-	hits, err := serve(200, "", page).Search(t.Context(), "篠浦 知螺", "books")
-	if err != nil || len(hits) != 2 || hits[0].ASIN != "B0GT2KKGD7" || hits[0].Format != "unknown" || hits[0].PriceYen != nil ||
-		hits[1].ASIN != "B0HN1P7RV5" || hits[1].Format != "kindle" || hits[1].PriceYen != nil {
-		t.Fatalf("hits=%+v error=%v", hits, err)
-	}
-}
-
-func TestSearchPriceBlockDoesNotBorrowPaperPriceForKindle(t *testing.T) {
+func TestSearchReadsPriceFromProductLink(t *testing.T) {
 	const page = `<div class="s-main-slot"><div data-component-type="s-search-result" data-asin="B0HN1P7RV5">
-<h2>作品</h2><div data-cy="price-recipe"><a href="/dp/B0HN1P7RV5">Kindle版</a>
-<div data-csa-c-asin="B0GT2KKGD7"><a href="/dp/B0GT2KKGD7">コミック (紙)</a>
-<span class="a-price"><span class="a-offscreen">￥814</span></span></div></div></div></div>`
-	hits, err := serve(200, "", page).Search(t.Context(), "篠浦知螺", "books")
-	if err != nil || len(hits) != 2 || hits[0].Format != "kindle" || hits[0].PriceYen != nil || hits[1].Format != "paper" {
+<div data-cy="title-recipe"><h2>絢爛たるグランドセーヌ 31</h2></div>
+<div data-cy="price-recipe">
+<div class="a-row"><a href="/dp/B0HN1P7RV5">Kindle版 (電子書籍)</a></div>
+<div class="a-row"><a aria-describedby="price-link" href="/dp/B0HN1P7RV5">
+<span class="a-price"><span class="a-offscreen">￥792</span></span>
+<span class="a-price a-text-price"><span class="a-offscreen">￥880</span></span></a></div>
+<div class="a-row"><a href="/dp/4253021468">コミック (紙)</a></div>
+<div class="a-row"><a aria-describedby="price-link" href="/dp/4253021468">
+<span class="a-price"><span class="a-offscreen">￥880</span></span></a></div></div></div></div>`
+	hits, err := serve(200, "", page).Search(t.Context(), "Cuvie")
+	if err != nil || len(hits) != 1 || hits[0].PriceYen == nil || *hits[0].PriceYen != 792 {
 		t.Fatalf("hits=%+v error=%v", hits, err)
-	}
-}
-
-func TestSearchUsesPrimaryEditionAndRejectsPricesInForeignAncestors(t *testing.T) {
-	const page = `<div class="s-main-slot"><div data-component-type="s-search-result" data-asin="B0GT2KKGD7">
-<h2>作品A</h2><a href="/dp/B0HH8R286V">Kindle版</a></div>
-<div data-component-type="s-search-result" data-asin="B0HH8R286V"><h2>作品B</h2>
-<a href="/dp/B0HH8R286V">コミック (紙)</a></div>
-<div data-component-type="s-search-result" data-asin="B0HN1P7RV5"><h2>作品C</h2><div data-csa-c-asin="B0GT2KKGD7">
-<div data-cy="price-recipe"><a href="/dp/B0HN1P7RV5">Kindle版</a>
-<span class="a-price"><span class="a-offscreen">￥814</span></span></div></div></div></div>`
-	hits, err := serve(200, "", page).Search(t.Context(), "篠浦知螺", "books")
-	if err != nil || len(hits) != 3 || hits[1].ASIN != "B0HH8R286V" || hits[1].Format != "paper" || hits[1].Title != "作品B" ||
-		hits[2].ASIN != "B0HN1P7RV5" || hits[2].Format != "kindle" || hits[2].PriceYen != nil {
-		t.Fatalf("hits=%+v error=%v", hits, err)
-	}
-}
-
-func TestSearchDoesNotCopyAuthorsAcrossEditions(t *testing.T) {
-	const kindle = `<div data-component-type="s-search-result" data-asin="B0HN1P7RV5"><h2>電子書籍</h2>
-<a href="/dp/B0HN1P7RV5">Kindle版</a></div>`
-	const paper = `<div data-component-type="s-search-result" data-asin="B0GT2KKGD7">
-<div data-cy="title-recipe"><h2>紙書籍</h2><div class="a-row"><a class="a-size-base">別の作者</a></div></div>
-<a href="/dp/B0HN1P7RV5">Kindle版</a></div>`
-	for _, cards := range []string{kindle + paper, paper + kindle} {
-		hits, err := serve(200, "", `<div class="s-main-slot">`+cards+`</div>`).Search(t.Context(), "対象作者", "books")
-		if err != nil || len(hits) != 2 {
-			t.Fatalf("hits=%+v error=%v", hits, err)
-		}
-		for _, hit := range hits {
-			if hit.ASIN == "B0HN1P7RV5" && (hit.Title != "電子書籍" || len(hit.Authors) != 0) {
-				t.Fatalf("unverified author attributed to Kindle: %+v", hit)
-			}
-		}
 	}
 }
 
@@ -248,7 +216,7 @@ func TestSearchSeparatesUnlinkedAuthorFromSeller(t *testing.T) {
 <span class="a-size-base">Cuvie</span><span class="a-size-base a-color-secondary"> | </span>
 <span class="a-size-base a-color-secondary">販売者:</span><a class="a-size-base">Amazon Services International LLC</a>
 </div></div><div data-cy="price-recipe"><a class="a-text-bold" href="/dp/B0HN1P7RV5">Kindle版</a>
-<span class="a-price"><span class="a-offscreen">￥792</span></span></div></div></div>`
+<a aria-describedby="price-link" href="/dp/B0HN1P7RV5"><span class="a-price"><span class="a-offscreen">￥792</span></span></a></div></div></div>`
 	client := serve(200, "", page)
 	transport := client.http.Transport
 	client.http.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
@@ -258,24 +226,10 @@ func TestSearchSeparatesUnlinkedAuthorFromSeller(t *testing.T) {
 		}
 		return transport.RoundTrip(req)
 	})
-	hits, err := client.Search(context.Background(), "Cuvie (+&)", "kindle")
+	hits, err := client.Search(context.Background(), "Cuvie (+&)")
 	if err != nil || len(hits) != 1 || len(hits[0].Authors) != 1 || hits[0].Authors[0] != "Cuvie" ||
 		hits[0].PriceYen == nil || *hits[0].PriceYen != 792 {
 		t.Fatalf("hits = %+v, error = %v", hits, err)
-	}
-}
-
-func TestSearchWithoutTitleWrapperKeepsMetadataAndPaidPrice(t *testing.T) {
-	const page = `<div class="s-main-slot"><div data-component-type="s-search-result" data-asin="B0HN1P7RV5">
-	<h2>作品</h2><div class="a-row"><span class="a-size-base">Cuvie</span></div>
-	<span class="a-size-base a-color-secondary a-text-normal">2026/12/18</span>
-	<span data-csa-c-buying-option-type="KINDLE_ALC" data-csa-c-asin="B0HN1P7RV5" data-csa-c-price-to-pay="0"></span>
-	<div data-cy="price-recipe"><a href="/dp/B0HN1P7RV5">Kindle版</a>
-	<span class="a-price"><span class="a-offscreen">￥792</span></span></div></div></div>`
-	hits, err := serve(200, "", page).Search(t.Context(), "Cuvie", "kindle")
-	if err != nil || len(hits) != 1 || !slices.Equal(hits[0].Authors, []string{"Cuvie"}) ||
-		hits[0].ReleaseDate != "2026-12-18" || hits[0].PriceYen == nil || *hits[0].PriceYen != 792 {
-		t.Fatalf("hits=%+v error=%v", hits, err)
 	}
 }
 
@@ -291,16 +245,6 @@ func TestBylineExtractsLongestKnownFormat(t *testing.T) {
 	}
 }
 
-func TestDuplicateSearchCardsPreferPurchasePriceOverZero(t *testing.T) {
-	const card = `<div data-component-type="s-search-result" data-asin="B0HN1P7RV5"><h2>作品</h2>
-<span data-csa-c-buying-option-type="KINDLE_ALC" data-csa-c-asin="B0HN1P7RV5" data-csa-c-price-to-pay="PRICE"></span></div>`
-	page := `<div class="s-main-slot">` + strings.Replace(card, "PRICE", "0", 1) + strings.Replace(card, "PRICE", "792", 1) + "</div>"
-	hits, err := serve(200, "", page).Search(t.Context(), "Cuvie", "kindle")
-	if err != nil || len(hits) != 1 || hits[0].PriceYen == nil || *hits[0].PriceYen != 792 {
-		t.Fatalf("hits=%+v error=%v", hits, err)
-	}
-}
-
 func TestUnexpectedResponsesAreClassified(t *testing.T) {
 	for _, row := range []struct {
 		code, path, body string
@@ -312,7 +256,7 @@ func TestUnexpectedResponsesAreClassified(t *testing.T) {
 		{"search_results_missing", "", "<h1>unexpected page</h1>", 200},
 	} {
 		t.Run(row.code, func(t *testing.T) {
-			_, err := serve(row.status, row.path, row.body).Search(context.Background(), "Cuvie", "kindle")
+			_, err := serve(row.status, row.path, row.body).Search(context.Background(), "Cuvie")
 			var classified responseError
 			if !errors.As(err, &classified) || classified.code != row.code || classified.status != row.status {
 				t.Fatalf("error = %v", err)
@@ -320,34 +264,64 @@ func TestUnexpectedResponsesAreClassified(t *testing.T) {
 		})
 	}
 	hits, err := serve(200, "", `<div id="search"><div class="s-no-results"></div></div>`).
-		Search(context.Background(), "Cuvie", "kindle")
+		Search(context.Background(), "Cuvie")
 	if err != nil || hits == nil || len(hits) != 0 {
 		t.Fatalf("empty results = %v, error = %v", hits, err)
 	}
 }
 
-func TestSearchHonorsSamePageReloadWithAmazonSession(t *testing.T) {
-	const page = `<div class="s-main-slot"><div data-component-type="s-search-result" data-asin="B0HN1P7RV5"><h2>新刊</h2></div></div>`
-	client := serve(200, "", page)
-	success := client.http.Transport
+func TestProductConfirmsShoppingAndRetriesWithSession(t *testing.T) {
+	const asin = "B0HV3ZNRCF"
+	const confirmation = `<form action="/errors_page/validateCaptcha" method="get">
+<input type="hidden" name="amzn" value="token"><input type="hidden" name="amzn-r" value="redirect">
+<input type="hidden" name="field-keywords" value=""><button type="submit">ショッピングを続ける</button></form>`
+	client := serve(200, "", confirmation)
+	challenge := client.http.Transport
+	accepted := serve(202, "", "").http.Transport
+	product := serve(200, "", `<link rel="canonical" href="/dp/`+asin+`"><h1 id="productTitle">作品</h1>`).http.Transport
 	calls := 0
 	client.http.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
 		calls++
-		if calls == 1 {
-			short := serve(200, "", `<meta http-equiv="refresh" content="0">`)
-			resp, err := short.http.Transport.RoundTrip(req)
-			resp.Header.Set("Set-Cookie", "session-id=anonymous; Domain=.amazon.co.jp; Path=/; Secure")
+		switch calls {
+		case 1:
+			return challenge.RoundTrip(req)
+		case 2:
+			if req.URL.Path != "/errors_page/validateCaptcha" || req.URL.Query().Get("amzn") != "token" ||
+				req.URL.Query().Get("amzn-r") != "redirect" || !req.URL.Query().Has("field-keywords") {
+				t.Fatalf("unexpected shopping confirmation URL: %s", req.URL)
+			}
+			resp, err := accepted.RoundTrip(req)
+			resp.Header.Set("Set-Cookie", "session-id=confirmed; Domain=.amazon.co.jp; Path=/; Secure")
 			return resp, err
+		case 3:
+			cookie, err := req.Cookie("session-id")
+			if req.URL.Path != "/dp/"+asin || err != nil || cookie.Value != "confirmed" {
+				t.Fatal("original product request did not retain the confirmation session")
+			}
+			return product.RoundTrip(req)
+		default:
+			t.Fatal("unexpected additional request")
+			return nil, nil
 		}
-		session, err := req.Cookie("session-id")
-		if err != nil || session.Value != "anonymous" {
-			t.Fatal("reload did not carry the Amazon session")
-		}
-		return success.RoundTrip(req)
 	})
-	hits, err := client.Search(t.Context(), "Cuvie", "kindle")
-	if err != nil || calls != 2 || len(hits) != 1 || hits[0].ASIN != "B0HN1P7RV5" {
-		t.Fatalf("calls=%d hits=%+v error=%v", calls, hits, err)
+	p, err := client.Product(t.Context(), asin)
+	if err != nil || p.ASIN != asin || calls != 3 {
+		t.Fatalf("product=%+v error=%v calls=%d", p, err, calls)
+	}
+}
+
+func TestProductStopsAtInputCaptcha(t *testing.T) {
+	client := serve(200, "", `<form action="/errors_page/validateCaptcha" method="get">
+<input id="captchacharacters" name="field-keywords"><button type="submit">ショッピングを続ける</button></form>`)
+	transport := client.http.Transport
+	calls := 0
+	client.http.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return transport.RoundTrip(req)
+	})
+	_, err := client.Product(t.Context(), "B0HV3ZNRCF")
+	if calls != 1 || !AccessRestricted(err) {
+		t.Fatalf("calls=%d error=%v", calls, err)
 	}
 }
 
@@ -366,7 +340,7 @@ func TestSearchRetriesOriginalURLAfterBrowserVerification(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			client := serve(200, "", browserVerificationHTML)
 			verification := client.http.Transport
-			success := serve(200, "", `<div class="s-main-slot"><div data-component-type="s-search-result" data-asin="B0HN1P7RV5"><h2>新刊</h2></div></div>`).http.Transport
+			success := serve(200, "", `<div class="s-main-slot"><div data-component-type="s-search-result" data-asin="B0HN1P7RV5"><div data-cy="title-recipe"><h2>新刊</h2></div></div></div>`).http.Transport
 			unavailable := serve(503, "", "<h1>Service unavailable</h1>").http.Transport
 			var delays []time.Duration
 			client.wait = func(_ context.Context, delay time.Duration) error {
@@ -391,7 +365,7 @@ func TestSearchRetriesOriginalURLAfterBrowserVerification(t *testing.T) {
 					return verification.RoundTrip(req)
 				}
 			})
-			hits, err := client.Search(t.Context(), "Cuvie", "kindle")
+			hits, err := client.Search(t.Context(), "Cuvie")
 			if calls != 4 || !slices.Equal(delays, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}) {
 				t.Fatalf("requests = %d, delays = %v", calls, delays)
 			}
@@ -507,27 +481,9 @@ func TestSearchCancellationStopsBrowserVerificationRetry(t *testing.T) {
 		cancel()
 		return waitForRetry(ctx, delay)
 	}
-	_, err := client.Search(ctx, "Cuvie", "kindle")
+	_, err := client.Search(ctx, "Cuvie")
 	if calls != 1 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("requests=%d; error=%v", calls, err)
-	}
-}
-
-func TestSearchReloadStopsAfterOneAttemptAndReportsRestrictedResponse(t *testing.T) {
-	client := serve(200, "", `<meta http-equiv="refresh" content="0">`)
-	initial := client.http.Transport
-	restricted := serve(503, "", `<form action="/errors/validateCaptcha"></form>`).http.Transport
-	calls := 0
-	client.http.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
-		calls++
-		if calls == 1 {
-			return initial.RoundTrip(req)
-		}
-		return restricted.RoundTrip(req)
-	})
-	_, err := client.Search(t.Context(), "Cuvie", "kindle")
-	if calls != 2 || !AccessRestricted(err) || !strings.Contains(err.Error(), "unexpected_html_redirect") {
-		t.Fatalf("calls=%d error=%v", calls, err)
 	}
 }
 

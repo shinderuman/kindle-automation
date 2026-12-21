@@ -19,6 +19,7 @@ func TestConfirmedAgeStateIsReusedByAnotherClient(t *testing.T) {
 	const gate = "/black-curtain/black-curtain"
 	file := filepath.Join(t.TempDir(), "age.json")
 	confirmed := 0
+	eligible := false
 
 	transport := testTransport(func(req *http.Request) (*http.Response, error) {
 		headers := http.Header{"Content-Type": {"text/html; charset=utf-8"}}
@@ -29,7 +30,7 @@ func TestConfirmedAgeStateIsReusedByAnotherClient(t *testing.T) {
 			sid, sidErr := req.Cookie("session-id")
 			token, tokenErr := req.Cookie("session-token")
 			bid, bidErr := req.Cookie("ubid-acbjp")
-			if sidErr != nil || tokenErr != nil || bidErr != nil || sid.Value != "anonymous-id" ||
+			if !eligible || sidErr != nil || tokenErr != nil || bidErr != nil || sid.Value != "anonymous-id" ||
 				token.Value != "confirmed-token" || !token.Quoted || bid.Value != "anonymous-browser" {
 				status = http.StatusFound
 				headers.Set("Location", gate)
@@ -42,6 +43,7 @@ func TestConfirmedAgeStateIsReusedByAnotherClient(t *testing.T) {
 			headers.Set("Set-Cookie", "ubid-acbjp=anonymous-browser; Domain=.amazon.co.jp; Path=/; Secure")
 		case confirmAgePath:
 			confirmed++
+			eligible = true
 			sid, sidErr := req.Cookie("session-id")
 			if sidErr != nil || sid.Value != "anonymous-id" {
 				t.Error("confirmation request lost its original session")
@@ -51,7 +53,9 @@ func TestConfirmedAgeStateIsReusedByAnotherClient(t *testing.T) {
 			}
 			status = http.StatusFound
 			headers.Set("Location", detail)
-			headers.Set("Set-Cookie", `session-token="confirmed-token"; Domain=.amazon.co.jp; Path=/; Max-Age=86400; Secure`)
+			if confirmed == 1 {
+				headers.Set("Set-Cookie", `session-token="confirmed-token"; Domain=.amazon.co.jp; Path=/; Max-Age=86400; Secure`)
+			}
 		default:
 			t.Fatalf("unexpected request path %s", req.URL.Path)
 		}
@@ -88,6 +92,13 @@ func TestConfirmedAgeStateIsReusedByAnotherClient(t *testing.T) {
 	}
 	if cookies := reloaded.http.Jar.Cookies(&url.URL{Scheme: "https", Host: "other.amazon.co.jp"}); len(cookies) != 0 {
 		t.Fatalf("age session was available to a different host")
+	}
+	eligible = false
+	if p, err := reloaded.Product(ctx, asin); err != nil || p.ASIN != asin {
+		t.Fatalf("renewed product = %+v; error = %v", p, err)
+	}
+	if p, err := create().Product(ctx, asin); err != nil || p.ASIN != asin || confirmed != 2 {
+		t.Fatalf("reused product = %+v; confirmations = %d; error = %v", p, confirmed, err)
 	}
 }
 

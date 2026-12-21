@@ -183,7 +183,7 @@ func TestBookFileStore_Delete(t *testing.T) {
 	seedBook(store, "k", book.KindleBook{ASIN: "B0TARGET001"}, book.KindleBook{ASIN: "B0KEEP000001"})
 	s := NewBookFileStore(store, "k")
 
-	if err := s.Delete(context.Background(), "B0TARGET001"); err != nil {
+	if err := s.DeleteChecked(context.Background(), []BookRecord{{Book: book.KindleBook{ASIN: "B0TARGET001"}}}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	obj, _ := store.Get(context.Background(), "k")
@@ -191,7 +191,7 @@ func TestBookFileStore_Delete(t *testing.T) {
 	if len(records) != 1 || records[0].Book.ASIN != "B0KEEP000001" {
 		t.Errorf("delete failed: %+v", records)
 	}
-	if err := s.Delete(context.Background(), "B0TARGET001"); err != nil {
+	if err := s.DeleteChecked(context.Background(), []BookRecord{{Book: book.KindleBook{ASIN: "B0TARGET001"}}}); err != nil {
 		t.Errorf("idempotent delete: %v", err)
 	}
 }
@@ -441,7 +441,7 @@ func TestBookFileStore_Delete_AbsentASINIsIdempotent(t *testing.T) {
 	seedBook(store, "paper", book.KindleBook{ASIN: "B0OTHER0001", Title: "keep"})
 	s := NewBookFileStore(store, "paper")
 
-	if err := s.Delete(context.Background(), "B0PAPER001"); err != nil {
+	if err := s.DeleteChecked(context.Background(), []BookRecord{{Book: book.KindleBook{ASIN: "B0PAPER001"}}}); err != nil {
 		t.Fatalf("Delete on absent ASIN should not error: %v", err)
 	}
 	obj, _ := store.Get(context.Background(), "paper")
@@ -455,7 +455,7 @@ func TestBookFileStore_Delete_MissingObjectErrors(t *testing.T) {
 	store := NewMemStore()
 	s := NewBookFileStore(store, "paper")
 
-	if err := s.Delete(context.Background(), "B0PAPER001"); !errors.Is(err, ErrObjectNotFound) {
+	if err := s.DeleteChecked(context.Background(), []BookRecord{{Book: book.KindleBook{ASIN: "B0PAPER001"}}}); !errors.Is(err, ErrObjectNotFound) {
 		t.Fatalf("err = %v, want wrap of ErrObjectNotFound", err)
 	}
 	if _, err := store.Get(context.Background(), "paper"); !errors.Is(err, ErrObjectNotFound) {
@@ -514,7 +514,11 @@ func TestBookFileStore_Delete_SavesSortOrder(t *testing.T) {
 	)
 	s := NewBookFileStore(store, "k")
 
-	if err := s.Delete(context.Background(), "B0MID"); err != nil {
+	checked, err := s.RecordsForASIN(context.Background(), "B0MID")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteChecked(context.Background(), checked); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	obj, _ := store.Get(context.Background(), "k")

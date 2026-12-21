@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -49,15 +48,6 @@ func Run() int {
 }
 
 func (c commands) amazonCatalog(stderr io.Writer) checks.Catalog {
-	if c.catalog == nil {
-		client := amazon.NewClient()
-		if configDir, err := os.UserConfigDir(); err == nil {
-			if err := client.LoadAgeSession(filepath.Join(configDir, "kindle-automation", "amazon-age.json")); err != nil {
-				fmt.Fprintln(stderr, err)
-			}
-		}
-		c.catalog = client
-	}
 	if c.confirmAge == nil {
 		return c.catalog
 	}

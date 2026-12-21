@@ -40,6 +40,19 @@ const (
 	paperFormat   = "paper"
 )
 
+const priceASINSelector = "[data-csa-c-asin], [data-asin]"
+
+func matchesPriceASIN(items *goquery.Selection, asin string) bool {
+	matches := true
+	items.EachWithBreak(func(_ int, item *goquery.Selection) bool {
+		buyingASIN, _ := item.Attr("data-csa-c-asin")
+		itemASIN, _ := item.Attr("data-asin")
+		matches = (buyingASIN == "" || buyingASIN == asin) && (itemASIN == "" || itemASIN == asin)
+		return matches
+	})
+	return matches
+}
+
 var (
 	asinPattern     = regexp.MustCompile(`^[A-Z0-9]{10}$`)
 	formatInByline  = regexp.MustCompile(`形式\s*[:：]\s*(.+)$`)
@@ -47,7 +60,6 @@ var (
 	exactYenPattern = regexp.MustCompile(`^[¥￥]\s*([0-9]+(?:,[0-9]{3})*)(?:\.0+)?$`)
 	purchasePattern = regexp.MustCompile(`[¥￥]\s*([0-9]+(?:,[0-9]{3})*)\s*で購入`)
 	pointPattern    = regexp.MustCompile(`(?i)([0-9]+(?:,[0-9]{3})*)\s*(?:pt|ポイント)`)
-	amountPattern   = regexp.MustCompile(`^([0-9]+(?:,[0-9]{3})*)(?:\.0+)?$`)
 	isbn10Pattern   = regexp.MustCompile(`\b(?:[0-9]-?){9}[0-9X]\b`)
 	isbn13Pattern   = regexp.MustCompile(`\b97[89](?:-?[0-9]){10}\b`)
 )

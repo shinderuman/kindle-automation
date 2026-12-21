@@ -30,11 +30,16 @@ const (
 )
 
 type Client struct {
-	baseURL        string
-	http           *http.Client
-	ageSessionFile string
-	wait           func(context.Context, time.Duration) error
+	baseURL          string
+	http             *http.Client
+	ageSessionFile   string
+	ageSessionLoaded bool
+	searchPage       pageFetcher
+	closeSearch      func()
+	wait             func(context.Context, time.Duration) error
 }
+
+type pageFetcher func(context.Context, string) (*goquery.Document, responseError, error)
 
 type responseError struct {
 	code        string
@@ -42,8 +47,8 @@ type responseError struct {
 	finalPath   string
 	contentType string
 	bytes       int
-	reload      *time.Duration
 	retryAfter  time.Duration
+	shoppingURL *url.URL
 }
 
 func (e responseError) Error() string {
@@ -52,8 +57,12 @@ func (e responseError) Error() string {
 }
 
 var errAccessRestricted = errors.New("access restricted by Amazon")
+var ErrSeriesPage = errors.New("series page returned by Amazon")
 
 func (e responseError) Is(target error) bool {
+	if target == ErrSeriesPage {
+		return e.code == "series_page"
+	}
 	return target == errAccessRestricted &&
 		(e.status == http.StatusTooManyRequests || e.code == "access_denied" || e.code == "captcha" ||
 			e.code == "browser_verification")
@@ -72,27 +81,6 @@ func (e responseError) retryable() bool {
 	default:
 		return false
 	}
-}
-
-func sameSearchReload(doc *goquery.Document, current, requested *url.URL) *time.Duration {
-	if !amazonJapanURL(current) || current.Path != "/s" ||
-		current.Query().Encode() != requested.Query().Encode() {
-		return nil
-	}
-	wait, location := refreshDirective(doc.Find("meta[http-equiv='refresh' i]").First())
-	seconds, err := strconv.ParseFloat(strings.TrimSpace(wait), 64)
-	if err != nil || !(seconds >= 0 && seconds <= 2) {
-		return nil
-	}
-	if location != "" {
-		target, err := current.Parse(location)
-		if err != nil || !amazonJapanURL(target) || target.Path != current.Path ||
-			target.Query().Encode() != current.Query().Encode() {
-			return nil
-		}
-	}
-	delay := time.Duration(seconds * float64(time.Second))
-	return &delay
 }
 
 func refreshDirective(meta *goquery.Selection) (string, string) {
@@ -118,12 +106,25 @@ func NewClient() *Client {
 }
 
 func (c *Client) Product(ctx context.Context, asin string) (Product, error) {
+	product, err := c.product(ctx, asin)
+	var verification *AgeVerification
+	if c.ageSessionLoaded && errors.As(err, &verification) {
+		return c.ConfirmAge(ctx, asin, verification)
+	}
+	return product, err
+}
+
+func (c *Client) product(ctx context.Context, asin string) (Product, error) {
 	if !ValidASIN(asin) {
 		return Product{}, fmt.Errorf("invalid ASIN %q", asin)
 	}
-	doc, response, err := c.fetch(ctx, "/dp/"+asin)
+	doc, response, err := c.fetch(ctx, "/dp/"+asin, c.fetchOnce)
 	if err != nil {
 		return Product{}, err
+	}
+	if doc.Find("#series-common-atf").Length() > 0 && doc.Find("#series-childAsin-list").Length() > 0 {
+		response.code = "series_page"
+		return Product{}, response
 	}
 	product := parseProduct(doc)
 	switch {
@@ -139,19 +140,14 @@ func (c *Client) Product(ctx context.Context, asin string) (Product, error) {
 	return Product{}, response
 }
 
-func (c *Client) Search(ctx context.Context, author, scope string) ([]SearchHit, error) {
+func (c *Client) Search(ctx context.Context, author string) ([]SearchHit, error) {
 	keyword := strings.NewReplacer("+", "%20", "%21", "!", "%27", "'", "%28", "(", "%29", ")", "%2A", "*").
 		Replace(url.QueryEscape(author))
-	path := "/s?k=" + keyword
-	switch scope {
-	case "kindle":
-		path += "&i=digital-text&rh=n%3A2250738051&s=date-desc-rank"
-	case "books":
-		path += "&i=stripbooks&s=date-desc-rank"
-	default:
-		return nil, fmt.Errorf("invalid search scope %q", scope)
+	path := "/s?k=" + keyword + "&i=digital-text&rh=n%3A2250738051&s=date-desc-rank"
+	if c.searchPage == nil {
+		return nil, fmt.Errorf("search browser is not started")
 	}
-	doc, response, err := c.fetch(ctx, path)
+	doc, response, err := c.fetch(ctx, path, c.searchPage)
 	if err != nil {
 		return nil, err
 	}
@@ -163,29 +159,28 @@ func (c *Client) Search(ctx context.Context, author, scope string) ([]SearchHit,
 	return hits, nil
 }
 
-func (c *Client) fetch(ctx context.Context, path string) (*goquery.Document, responseError, error) {
-	var reloadErr error
+func (c *Client) fetch(ctx context.Context, path string, fetchOnce pageFetcher) (*goquery.Document, responseError, error) {
 	var waited time.Duration
+	var shoppingConfirmed bool
 	for attempt := 0; ; attempt++ {
-		doc, response, err := c.fetchOnce(ctx, path)
+		doc, response, err := fetchOnce(ctx, path)
 		if err == nil {
 			return doc, response, nil
 		}
 		if ctx.Err() != nil {
 			return nil, response, ctx.Err()
 		}
-		reload := response.reload != nil && reloadErr == nil
-		if attempt == maxFetchRetries || (!reload && !response.retryable()) {
-			if reloadErr != nil {
-				err = fmt.Errorf("%v; search reload: %w", reloadErr, err)
+		if response.shoppingURL != nil && !shoppingConfirmed && attempt < maxFetchRetries {
+			if confirmErr := c.confirmShopping(ctx, response.shoppingURL, c.baseURL+path); confirmErr != nil {
+				return nil, response, fmt.Errorf("%w: shopping confirmation: %v", err, confirmErr)
 			}
+			shoppingConfirmed = true
+			continue
+		}
+		if attempt == maxFetchRetries || !response.retryable() {
 			return nil, response, err
 		}
 		delay := max(time.Second<<attempt, response.retryAfter)
-		if reload {
-			reloadErr = err
-			delay = *response.reload
-		}
 		if delay > maxRetryWait-waited {
 			return nil, response, err
 		}
@@ -257,17 +252,60 @@ func (c *Client) fetchOnce(ctx context.Context, path string) (*goquery.Document,
 		return nil, meta, fmt.Errorf("%w: %w", meta, err)
 	}
 	if meta.code = classifyPage(doc, meta.finalPath, resp.StatusCode); meta.code != "" {
+		if meta.code == "captcha" && resp.StatusCode == http.StatusOK {
+			meta.shoppingURL = shoppingConfirmationURL(doc, resp.Request.URL)
+		}
 		if meta.code == "age_verification" && resp.StatusCode == http.StatusOK {
 			if confirmation := ageConfirmationLink(doc, resp.Request.URL); confirmation != nil {
 				return nil, meta, &AgeVerification{responseError: meta, link: confirmation, referer: resp.Request.URL}
 			}
 		}
-		if meta.code == "unexpected_html_redirect" {
-			meta.reload = sameSearchReload(doc, resp.Request.URL, req.URL)
-		}
 		return nil, meta, meta
 	}
 	return doc, meta, nil
+}
+
+func shoppingConfirmationURL(doc *goquery.Document, current *url.URL) *url.URL {
+	form := doc.Find("form[action*='validateCaptcha']").First()
+	if form.Length() == 0 || form.Find("input:not([type='hidden']), textarea, select, img").Length() != 0 ||
+		nodeText(form.Find("button[type='submit']").First()) != "ショッピングを続ける" {
+		return nil
+	}
+	method, _ := form.Attr("method")
+	if !strings.EqualFold(method, http.MethodGet) {
+		return nil
+	}
+	action, _ := form.Attr("action")
+	target, err := current.Parse(action)
+	if err != nil || !amazonJapanURL(target) || target.Path != "/errors_page/validateCaptcha" {
+		return nil
+	}
+	query := target.Query()
+	form.Find("input[type='hidden'][name]").Each(func(_ int, input *goquery.Selection) {
+		name, _ := input.Attr("name")
+		value, _ := input.Attr("value")
+		query.Add(name, value)
+	})
+	target.RawQuery = query.Encode()
+	return target
+}
+
+func (c *Client) confirmShopping(ctx context.Context, target *url.URL, referer string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return err
+	}
+	setHeaders(req)
+	req.Header.Set("Referer", referer)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func retryAfterDelay(value string) time.Duration {

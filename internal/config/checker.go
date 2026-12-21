@@ -14,7 +14,6 @@ type CheckerConfigs struct {
 	SaleChecker          SaleCheckerConfig          `json:"SaleChecker"`
 	NewReleaseChecker    NewReleaseCheckerConfig    `json:"NewReleaseChecker"`
 	PaperToKindleChecker PaperToKindleCheckerConfig `json:"PaperToKindleChecker"`
-	PaperGistError       error                      `json:"-"`
 }
 
 type SaleCheckerConfig struct {
@@ -37,11 +36,6 @@ type PaperToKindleCheckerConfig struct {
 	Enabled      bool   `json:"Enabled"`
 	GistID       string `json:"GistID"`
 	GistFilename string `json:"GistFilename"`
-}
-
-type gistSettings struct {
-	GistID       string
-	GistFilename string
 }
 
 func DecodeCheckerConfigs(data []byte, section string) (CheckerConfigs, error) {
@@ -73,13 +67,6 @@ func DecodeCheckerConfigs(data []byte, section string) (CheckerConfigs, error) {
 	}
 	if err := decodeSection(raw, section, target); err != nil {
 		return CheckerConfigs{}, err
-	}
-	if section == "NewReleaseChecker" {
-		var paper gistSettings
-		result.PaperGistError = decodeSection(fields.PaperToKindleChecker, "PaperToKindleChecker", &paper)
-		if result.PaperGistError == nil {
-			result.PaperToKindleChecker.GistID, result.PaperToKindleChecker.GistFilename = paper.GistID, paper.GistFilename
-		}
 	}
 	return result, nil
 }

@@ -15,3 +15,5 @@ go build -o kindle-automation ./cmd/kindle-automation
 ```
 
 チェックの設定はS3の `checker_configs.json` と `excluded_title_keywords.json` にあります。
+
+新刊チェックの作者検索にはGoogle Chromeが必要です。
